@@ -1,0 +1,11 @@
+/target/
+/reference/tests/work/
+/reference/tests/work_remote/
+/reference/tests/work_tags/
+/reference/tests/work_tempo/
+/reference/tests/work_sign/
+__pycache__/
+*.pyc
+*.pyd
+*.so
+*.tmp

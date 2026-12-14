@@ -1,0 +1,27 @@
+{
+  "spec": "seri 1.0",
+  "good": [
+    {
+      "id": "a568106b59b2ca698c6247edd1e062a3079ba5369b6c536ee816a5384c47cf94",
+      "type": "pcm",
+      "enc": "flac",
+      "models": [],
+      "note": "12-bit mono FLAC, verbatim, extrema and sign extension"
+    },
+    {
+      "id": "5e2d7f6090589d0ed2652f3bc88b54f585bd4e58c6c6dc76609d283b662e518e",
+      "type": "pcm",
+      "enc": "flac",
+      "models": [],
+      "note": "16-bit mono FLAC, verbatim, extrema and sign extension"
+    },
+    {
+      "id": "034e6263b92906557f9ada7669e369fc9ed57b2485bfdf6625cad036fd803799",
+      "type": "pcm",
+      "enc": "flac",
+      "models": [],
+      "note": "20-bit mono FLAC, verbatim, extrema and sign extension"
+    }
+  ],
+  "bad": []
+}

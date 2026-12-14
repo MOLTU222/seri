@@ -1,0 +1,432 @@
+{
+ "spec": "seri 1.0",
+ "good": [
+  {
+   "id": "cf15f0d0ed9190d3b4666ffb814592d5497f3633dee8e77d45c14650d15ef226",
+   "type": "pcm",
+   "enc": "flac",
+   "models": [],
+   "note": "24-bit keyframe (flac)"
+  },
+  {
+   "id": "3673ed12ad6c27a9eb4fae244ff46540aeff68880c0d7febd102c13b1f01ddc1",
+   "type": "pcm",
+   "enc": "flac",
+   "models": [],
+   "note": "16-bit keyframe (flac)"
+  },
+  {
+   "id": "0c009bc757b932c55897bc4eae6ae066eed55a9271fa6de522ed3b0558231053",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "32-bit integer keyframe (planes)"
+  },
+  {
+   "id": "b0b0bfbfaa82d778b9c52ca75ab40060a2f278a12b6652118598735dffca9b6e",
+   "type": "pcm",
+   "enc": "f32int",
+   "models": [],
+   "note": "float32 holding 24-bit values (f32int)"
+  },
+  {
+   "id": "532df58b1f7a471c1381ce554d894494e8420422eab070e0695521f746da81d8",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "float32 general (planes)"
+  },
+  {
+   "id": "05c65187e04cd5772284f745ba1186592eabdcf26f265d3c053129b832ee4dfa",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0
+   ],
+   "note": "identity: same audio, 1 s cut at 1.0 s"
+  },
+  {
+   "id": "2040571f4b1b3651a9535c5d901de383ea327f5dcde5e7164e0736ecf764f6df",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    1
+   ],
+   "note": "gain curve: fade out"
+  },
+  {
+   "id": "6efc545f4ee548d748cfc0bdbb573b3569fa7a9b4079dc2f658f7944625f02a7",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5
+   ],
+   "note": "EQ, low shelf (encoder picks the model)"
+  },
+  {
+   "id": "cd64d119d75e317bdc6a7e6645f668b871993a4e1b70194e3dc36b6baadf2bc8",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    3,
+    5
+   ],
+   "note": "EQ with fade in (encoder picks the model)"
+  },
+  {
+   "id": "14c37a3c6be3978eb082a57f1324c5b2f04a172940055a1fb4420e203b24b5b5",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    6
+   ],
+   "note": "sparse forward: echo added (92 ms)"
+  },
+  {
+   "id": "9daec2bff1ed0b5d534e2e24cc98a2b9dbb6bd36151c750d7c10c22616c83ab0",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0,
+    "ADD"
+   ],
+   "note": "ADD: new material in the middle"
+  },
+  {
+   "id": "c0a968a6f7812419f6d4781ec24f878e23970056e2178bda1e63cec177429145",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5
+   ],
+   "note": "sparse inverse: echo removed"
+  },
+  {
+   "id": "b54fedba0521b317d0bbc6e2523f659e77c42f466fe32f59869d61406e8caed3",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5
+   ],
+   "note": "window: mix of two blocks"
+  },
+  {
+   "id": "ad7f8e5da7c4eb2eb04909c32ee8692d0fb1e5676113a6c411313e7d4d5362cd",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5
+   ],
+   "note": "window: slice across two blocks"
+  },
+  {
+   "id": "3463bbf5a17e6e10bb8acf7d3707cb4622afdf5320fd9b4d9d65a6761e83b27a",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5
+   ],
+   "note": "delta with carried history"
+  },
+  {
+   "id": "0995bbb14c09d7eabba23518abee50687d06d25fdb66b7d80d6846a562a9c5b6",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    2
+   ],
+   "note": "effort max: long filter (reverb added)"
+  },
+  {
+   "id": "dc1eeafe0760e71c48a3dd4f47d8ba210329b09171f1b5e0dc0182205c8826d2",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    4
+   ],
+   "note": "effort max: dense feedback (reverb removed)"
+  },
+  {
+   "id": "9af862842a19909241a99aad48917477fb0fd5701fd1a7e91b29a2ef000be3e5",
+   "type": "blob",
+   "enc": "raw",
+   "models": [],
+   "note": "blob (raw)"
+  },
+  {
+   "id": "09bad6ab0b38fdd76941ee52a009095484d2f18ab0e876fdd0ab7dce51cb54dd",
+   "type": "blob",
+   "enc": "bindelta",
+   "models": [],
+   "note": "blob against a base (bindelta)"
+  },
+  {
+   "id": "59f1b0f24702115f56f209c1af5c0d1f041abc978b67f34e81c0a7ca8f11d767",
+   "type": "tree",
+   "enc": "raw",
+   "models": [],
+   "note": "tree"
+  },
+  {
+   "id": "f5464f96efa5c80a61d74d725efab32d15d3cb016473dae75383f2b62554ebcb",
+   "type": "commit",
+   "enc": "raw",
+   "models": [],
+   "note": "commit"
+  },
+  {
+   "id": "90717ac07c2f10c8fd3e23ce84b4b7e50a9e432d3d34f7a466ff7046c0c84c00",
+   "type": "commit",
+   "enc": "raw",
+   "models": [],
+   "note": "commit with an SSH signature (sig)"
+  },
+  {
+   "id": "5e89904867ce3ca7d356ea950fa46bd012560bba7c1ba7a3fa5ba6fc688c1cc6",
+   "type": "audio",
+   "enc": "raw",
+   "models": [],
+   "note": "audio object with blocks of different lengths (lens)"
+  },
+  {
+   "id": "0f96db1d7c96673281ecf473195f1dcef97e8ab8dd82f1aa40ffc72914e6eda6",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    2
+   ],
+   "note": "hand-made: model 2 (ARX) without src, with an lt tap"
+  },
+  {
+   "id": "7b0588eadd069f815c9e4e62ba0cd9f66026c0e042cb186847b62687f46b16df",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    3
+   ],
+   "note": "hand-made: model 3 boundary gains (first and last knot differ from the curve)"
+  },
+  {
+   "id": "104ef887e7b1f48004a24ef315d65a6f16e93c6fde470cee86bc1514a5239d7c",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0,
+    1
+   ],
+   "note": "hand-made: model 0 at negative b, then model 1 with K=120"
+  },
+  {
+   "id": "578f5eddf75aa2ffd54520606089f1ff5da053ffb447e488e1692fa1ff751330",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5,
+    6
+   ],
+   "note": "hand-made: model 6 with negative and positive offsets, model 5 with empty lt"
+  },
+  {
+   "id": "aacef56d00b0b899c09ddc5372d1650823fc5a2eb06fab944ed15d2417555ef4",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    5
+   ],
+   "note": "hand-made: hist longer than P-2 (clamped), model 5 reading 48002 back"
+  },
+  {
+   "id": "163d0418d55f033fe4c05a5c0a8ee7f9adaee4dcce13bfa261b2c7f12f59a7a2",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0,
+    1,
+    3
+   ],
+   "note": "hand-made: long FIR (N=4096) as the source of models 0, 1 and 3"
+  },
+  {
+   "id": "a319af8f9d544f3555d4537f14c51c8b343288bd21724920eb60dd221fd3e86e",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    4,
+    "ADD"
+   ],
+   "note": "hand-made: dense feedback with L=200, then ADD"
+  },
+  {
+   "id": "222a154c1bded05e015639be666cd69fb03b1af1308a69c9d3611aa7f05d228b",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0
+   ],
+   "note": "hand-made: 16-bit target (values must fit 16 bits)"
+  },
+  {
+   "id": "6cec6102810b8f60043e8eb5942c8be9b249707e33aeb5b984a327f8fbdd6437",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0,
+    1,
+    "ADD"
+   ],
+   "note": "hand-made: sparse residual as zstd byte planes (res: zstd), two COPY ops and an ADD"
+  },
+  {
+   "id": "f993e8b5a41302abf385f349307417d8b275c22ecccc7f23e60b1f4a2f68d5ff",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    0,
+    2
+   ],
+   "note": "hand-made: resampling source (rs) with a negative start, read by models 0 and 2"
+  },
+  {
+   "id": "2b5833683eb695c81ecf859069a482652e2ba1f71cb03f3391b8623f32d2e6ad",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    1,
+    3
+   ],
+   "note": "hand-made: WSOLA source (ola) with t0 < 0, read by models 1 and 3"
+  },
+  {
+   "id": "906701ead018ce3683c5d31142ead7dd6a47cbf7a96f0662e7c0ca3c567a6e2f",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    7
+   ],
+   "note": "encoder: soft clip (model 7, ARX + memory polynomial)"
+  },
+  {
+   "id": "a468c95d774283e8c05d1083164ec539ff7b3d20e3f3c0ab5832407e55bc5c7e",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    7,
+    "ADD"
+   ],
+   "note": "hand-made: model 7 with odd and even terms, negative coefficients and feedback"
+  }
+ ],
+ "bad": [
+  {
+   "id": "3ce16cf9e99436421ce8a9e81934ad499c4eec1446f45f2bf6a091aa69fb35e6",
+   "why": "window runs past the end of its blocks"
+  },
+  {
+   "id": "701eb3c8c8c412859e11614b4d518c050c1e63184a66b70ead4adf920dc1368c",
+   "why": "depth above 64"
+  },
+  {
+   "id": "ac0a5cc395ab891d611a5086a6d7a3e299acf69c6d336ad8f93ca8ceea18b94a",
+   "why": "deps do not list the base"
+  },
+  {
+   "id": "eec0adc05f1ad5f92a918c88ecaa4e82108ac4ae2d529ac68f40e0773b6b63c3",
+   "why": "unknown field in an op"
+  },
+  {
+   "id": "6e95781a424d2b9f4ff80e3950095baf13cf84b5ba7dda7f4a311417543acaf8",
+   "why": "src on model 5"
+  },
+  {
+   "id": "38add90f030af3d061ba5d0a21cb9a63b7a3256956cb97c4559162c285b65918",
+   "why": "gain curve without K"
+  },
+  {
+   "id": "4892110955aa199fc0e9d8c3aca2a5afdb294c108a18410a68389ae9863f4faa",
+   "why": "auxiliary stream shorter than N"
+  },
+  {
+   "id": "74f9e89992666e9328f3f49f39637fd70b82f156f5b2299cdd38b2a0bee9ff1c",
+   "why": "extra bytes after the zstd frame of the diff header"
+  },
+  {
+   "id": "7b9b9acc8bf0203954397e52d73e5b4da58594088c7f118b58e49874e5f28c33",
+   "why": "decoded samples do not fit the bit depth"
+  },
+  {
+   "id": "d02edc47152b26f154cd5e6408aa5e7aeedb40508368cecfc75a747b46045d09",
+   "why": "unknown residual coding"
+  },
+  {
+   "id": "353ca9b6aee9c4cd24558774bb0c79629b8210af166d3142b7894b9851e5fb4a",
+   "why": "zstd residual shorter than the ops"
+  },
+  {
+   "id": "bb2653cb1b68bff1fa8cbdcec104ff545430391613c8702953b8db06527a4b5c",
+   "why": "extra bytes after the zstd residual frame"
+  },
+  {
+   "id": "8786d94873c143aa8f4a06ef4445829529ce1c1503562b9fb7b98522f568c52f",
+   "why": "rs with a phase count that is not a power of two"
+  },
+  {
+   "id": "fec52a14cdacac9f8721043f799152c9c7aba1dcfd7e26d26b3c0d651d89e147",
+   "why": "rs table shorter than (P+1)*T"
+  },
+  {
+   "id": "8932e282f2bbe02f6f9363c4c203028d050eccd7dc6c8af2cb7ce69205b85c59",
+   "why": "ola with t0 = -N (must be greater than -N)"
+  },
+  {
+   "id": "05ab8623a0a28187d72c16caaebb9c821e3e03cae203b114861262a92600bdce",
+   "why": "src on model 6 with an rs source"
+  },
+  {
+   "id": "85e982c60cbf3fad0d6880108efabbf004da9feb4921aa21474b8be5752e9b7b",
+   "why": "model 7 with a polynomial of the wrong length"
+  },
+  {
+   "id": "32b33684bf444b6afc22fa36391f659dc4530e15410effc8b40cf60c4cdd52f1",
+   "why": "model 7 coefficient larger than 2^30"
+  },
+  {
+   "id": "63602eaa4d06107e78cffd1f48becae3ea3187f4018b922e56b90919dcc71c97",
+   "why": "src on model 7 with an rs source"
+  },
+  {
+   "id": "8aec4e4876f854f688d0ebfc8f37598f38e5fd6903cccc850ca36591175aeb60",
+   "why": "extra bytes after a raw zstd frame"
+  },
+  {
+   "id": "860106ea81e026ee1e58c90ca4c14ba3d963c456650ff106c58d3519ee347c84",
+   "why": "tree JSON not in canonical form",
+   "level": "object"
+  },
+  {
+   "id": "ef37affe0472c70469b631195a93f6bbe9d9964615303f7aab1b662d900b22f8",
+   "why": "audio lens do not add up to frames",
+   "level": "object"
+  },
+  {
+   "id": "7551705aff3faa77b3cb31152e1fd59507329ba9908ffe2e968f99c1f5594d41",
+   "why": "commit sig without a value",
+   "level": "object"
+  },
+  {
+   "id": "91c4cc5e15132d4a6604b44a2346e1e95524b76f883ad6dd961d9f3087b752da",
+   "why": "record is fine but its content does not match the id"
+  },
+  {
+   "id": "0a2222a1608e58b5dfe2961661cc345a631c39922806533ddc9f250a99543bad",
+   "why": "a flipped bit in a diff payload"
+  },
+  {
+   "id": "69925c9ca68758ee3da5b0bb9ca15da9860611c90cee3c5bab26fdfa976cb0b4",
+   "why": "bad record magic"
+  },
+  {
+   "id": "a9e59b83ae1692473d83b46a7dce58631e02724ab6041f82bac2e32b70671df7",
+   "why": "header length out of range"
+  }
+ ]
+}

@@ -1,0 +1,22 @@
+[package]
+name = "seri"
+version = "1.0.0-dev.5"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Lossless audio version control for the seri v1 repository format"
+
+[dependencies]
+anyhow = "1"
+hex = "0.4"
+ignore = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+sha2 = "0.10"
+similar = "2"
+tempfile = "3"
+unicode-normalization = "0.1"
+zstd = { version = "0.13", features = ["experimental"] }
+
+[profile.test.package.seri]
+opt-level = 2

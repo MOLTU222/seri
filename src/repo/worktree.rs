@@ -1,0 +1,646 @@
+//! Staging, trees and working files. Tree and index paths are untrusted.
+use super::*;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub(super) struct Entry {
+    pub kind: String,
+    pub id: String,
+    pub exec: bool,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub sha256: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub conflict: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub sides: BTreeMap<String, Option<Entry>>,
+}
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.id == other.id
+            && self.exec == other.exec
+            && self.conflict == other.conflict
+            && self.sides == other.sides
+    }
+}
+impl Entry {
+    pub fn new(kind: &str, id: String, exec: bool) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            id,
+            exec,
+            ..Self::default()
+        }
+    }
+    fn check(&self) -> Result<()> {
+        if self.conflict {
+            ensure!(self.sides.contains_key("ours"), "conflict missing ours");
+            for side in self.sides.values().flatten() {
+                ensure!(!side.conflict, "nested conflict");
+                side.check()?
+            }
+        } else {
+            ensure!(
+                self.sides.is_empty()
+                    && matches!(self.kind.as_str(), "blob" | "audio")
+                    && valid_id(&self.id),
+                "bad index entry"
+            )
+        }
+        Ok(())
+    }
+    pub fn bytes(&self, dir: &Path) -> Result<Vec<u8>> {
+        ensure!(!self.conflict, "unresolved conflict");
+        let o = codec::read(dir, &self.id)?;
+        ensure!(o.kind == self.kind, "wrong file type");
+        match o.kind.as_str() {
+            "audio" => audio::restore(dir, &parse(&o.data)?),
+            "blob" => Ok(o.data),
+            _ => bail!("invalid file entry"),
+        }
+    }
+    fn stat(&mut self, p: &Path, data: &[u8]) -> Result<()> {
+        let m = p.metadata()?;
+        self.mtime_ns = mtime(&m);
+        self.size = m.len();
+        self.sha256 = object::sha256(data);
+        Ok(())
+    }
+}
+pub(super) type Index = BTreeMap<String, Entry>;
+
+fn mtime(m: &fs::Metadata) -> i64 {
+    m.modified()
+        .ok()
+        .and_then(|s| s.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |s| s.as_nanos() as i64)
+}
+#[cfg(unix)]
+fn executable(m: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    m.permissions().mode() & 0o111 != 0
+}
+#[cfg(not(unix))]
+fn executable(_m: &fs::Metadata) -> bool {
+    false
+}
+fn root(dir: &Path) -> Result<&Path> {
+    dir.parent().context("missing work tree")
+}
+fn check_name(name: &str) -> Result<()> {
+    ensure!(name.split('/').all(safe_part), "unsafe path: {name}");
+    Ok(())
+}
+pub(super) fn work_path(dir: &Path, name: &str) -> Result<PathBuf> {
+    check_name(name)?;
+    let mut p = root(dir)?.to_owned();
+    for part in name.split('/') {
+        let mut child = p.join(part);
+        // Preserve the on-disk spelling of a decomposed Unicode filename,
+        // but use NFC consistently in tree objects and in the index.
+        if !child.try_exists()? && !part.is_ascii() && p.is_dir() {
+            let mut matching = None;
+            for item in fs::read_dir(&p)? {
+                let item = item?;
+                if item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|s| s.nfc().eq(part.chars()))
+                {
+                    ensure!(matching.is_none(), "ambiguous normalized filename {name}");
+                    matching = Some(item.path());
+                }
+            }
+            if let Some(path) = matching {
+                child = path
+            }
+        }
+        p = child;
+        ensure!(!p.is_symlink(), "symlink in path {name}")
+    }
+    Ok(p)
+}
+pub(super) fn relative(dir: &Path, s: &str) -> Result<String> {
+    let path = std::path::absolute(s)?;
+    let mut parts = vec![];
+    for part in path.strip_prefix(root(dir)?)?.components() {
+        match part {
+            std::path::Component::Normal(p) => parts.push(p.to_str().context("non-UTF-8 path")?),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                parts.pop().context("outside working tree")?;
+            }
+            _ => bail!("unsafe path"),
+        }
+    }
+    let name: String = parts.join("/").nfc().collect();
+    if !name.is_empty() {
+        check_name(&name)?
+    }
+    Ok(name)
+}
+pub(super) fn selected(name: &str, paths: &[String]) -> bool {
+    paths.iter().any(|prefix| {
+        prefix.is_empty()
+            || name == prefix
+            || name
+                .strip_prefix(prefix)
+                .is_some_and(|s| s.starts_with('/'))
+    })
+}
+pub(super) fn index(dir: &Path) -> Result<Index> {
+    let file = dir.join("index");
+    if !file.try_exists()? {
+        return Ok(Index::new());
+    }
+    let mut v = object::parse_file(&fs::read(file)?)?;
+    ensure!(v["version"] == 1, "unsupported index version");
+    let entries: Index = serde_json::from_value(v["entries"].take())?;
+    for (p, e) in &entries {
+        check_name(p)?;
+        e.check()?
+    }
+    Ok(entries)
+}
+pub(super) fn save(dir: &Path, idx: &Index) -> Result<()> {
+    let mut entries = serde_json::to_value(idx)?;
+    for (name, e) in idx {
+        if e.conflict {
+            entries[name] = json!({"conflict":true,"sides":e.sides})
+        }
+    }
+    atomic(
+        &dir.join("index"),
+        &serde_json::to_vec(&json!({"version":1,"entries":entries}))?,
+    )
+}
+
+pub(super) fn snapshot(dir: &Path, id: Option<&str>) -> Result<Index> {
+    let mut out = Index::new();
+    let Some(id) = id else { return Ok(out) };
+    let commit = json_object(dir, id, "commit")?;
+    let mut pending = vec![(String::new(), string(&commit["tree"])?.to_owned())];
+    while let Some((prefix, tree)) = pending.pop() {
+        let v = json_object(dir, &tree, "tree")?;
+        for e in arr(&v["entries"])? {
+            let name = format!("{}{}", prefix, string(&e["name"])?);
+            check_name(&name)?;
+            ensure!(name.len() <= 32767, "path too long");
+            let id = string(&e["id"])?.to_owned();
+            let kind = string(&e["kind"])?;
+            if kind == "tree" {
+                pending.push((name + "/", id))
+            } else {
+                out.insert(name, Entry::new(kind, id, e["exec"] == true));
+            }
+        }
+    }
+    Ok(out)
+}
+pub(super) fn head(dir: &Path) -> Result<Index> {
+    snapshot(dir, tip(dir)?.as_deref())
+}
+pub(super) fn write_tree(dir: &Path, idx: &Index) -> Result<String> {
+    let mut folders: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    folders.entry(String::new()).or_default();
+    for (name, e) in idx {
+        ensure!(!e.conflict, "unresolved: {name}");
+        let o = codec::read(dir, &e.id)?;
+        ensure!(o.kind == e.kind, "invalid object type {name}");
+        let (parent, leaf) = name.rsplit_once('/').unwrap_or(("", name));
+        folders.entry(parent.to_owned()).or_default().insert(
+            leaf.into(),
+            json!({"name":leaf,"kind":e.kind,"id":e.id,"exec":e.exec}),
+        );
+    }
+    while let Some((name, entries)) = folders.pop_last() {
+        let tree = json!({"entries":entries.into_values().collect::<Vec<_>>()});
+        let id = object::put(dir, "tree", &serde_json::to_vec(&tree)?)?;
+        if name.is_empty() {
+            return Ok(id);
+        }
+        let (parent, leaf) = name.rsplit_once('/').unwrap_or(("", &name));
+        ensure!(
+            folders
+                .entry(parent.to_owned())
+                .or_default()
+                .insert(
+                    leaf.into(),
+                    json!({"name":leaf,"id":id,"kind":"tree","exec":false})
+                )
+                .is_none(),
+            "file/directory collision"
+        );
+    }
+    bail!("missing root tree")
+}
+
+fn ignores(dir: &Path) -> Result<Gitignore> {
+    let mut b = GitignoreBuilder::new(root(dir)?);
+    let file = root(dir)?.join(".seriignore");
+    if file.is_file()
+        && !file.is_symlink()
+        && let Some(err) = b.add(file)
+    {
+        return Err(err.into());
+    }
+    Ok(b.build()?)
+}
+fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
+    let file = root(dir)?.join(".seriattributes");
+    let (mut audio, mut exact) = (true, false);
+    if file.is_file() && !file.is_symlink() {
+        for line in fs::read_to_string(file)?.lines() {
+            let mut fields = line.split_whitespace();
+            let Some(pattern) = fields.next() else {
+                continue;
+            };
+            if pattern.starts_with('#') {
+                continue;
+            }
+            let mut b = GitignoreBuilder::new(root(dir)?);
+            b.add_line(None, pattern)?;
+            if b.build()?.matched(name, false).is_ignore() {
+                for attr in fields {
+                    match attr {
+                        "-audio" => audio = false,
+                        "audio" => audio = true,
+                        "exact-bytes" => exact = true,
+                        "-exact-bytes" => exact = false,
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    Ok((audio, exact))
+}
+fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
+    let mut pending = vec![String::new()];
+    let mut paths = BTreeSet::new();
+    let ignore = ignores(dir)?;
+    let sides = merge::side_names(dir)?;
+    while let Some(prefix) = pending.pop() {
+        let folder = if prefix.is_empty() {
+            root(dir)?.to_owned()
+        } else {
+            work_path(dir, prefix.trim_end_matches('/'))?
+        };
+        let mut seen = BTreeSet::new();
+        for item in fs::read_dir(folder)? {
+            let item = item?;
+            let kind = item.file_type()?;
+            let leaf = item
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid filename"))?;
+            if leaf.eq_ignore_ascii_case(".seri") || kind.is_symlink() {
+                continue;
+            }
+            let name: String = format!("{prefix}{leaf}").nfc().collect();
+            ensure!(
+                seen.insert(name.clone()),
+                "ambiguous normalized filename {name}"
+            );
+            if ignore.matched(&name, kind.is_dir()).is_ignore() || sides.contains(&name) {
+                continue;
+            }
+            if kind.is_dir() {
+                pending.push(name + "/")
+            } else if kind.is_file() && !idx.contains_key(&name) {
+                paths.insert(name);
+            }
+        }
+    }
+    Ok(paths)
+}
+fn clean(dir: &Path, name: &str, e: &Entry) -> Result<bool> {
+    let p = work_path(dir, name)?;
+    if e.conflict || !p.is_file() {
+        return Ok(false);
+    }
+    let meta = p.metadata()?;
+    if cfg!(unix) && executable(&meta) != e.exec {
+        return Ok(false);
+    }
+    if e.size == meta.len() && e.mtime_ns != 0 && e.mtime_ns == mtime(&meta) {
+        return Ok(true);
+    }
+    let data = fs::read(p)?;
+    if !e.sha256.is_empty() && object::sha256(&data) == e.sha256 {
+        return Ok(true);
+    }
+    Ok(data == e.bytes(dir)?)
+}
+pub(super) fn require_clean(dir: &Path, idx: &Index) -> Result<()> {
+    ensure!(head(dir)? == *idx, "staged changes would be overwritten");
+    for (p, e) in idx {
+        ensure!(clean(dir, p, e)?, "local changes in {p}")
+    }
+    Ok(())
+}
+pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<()> {
+    let mut idx = index(dir)?;
+    let override_settings = args.iter().any(|arg| {
+        ["--block", "--carry", "--restart"].contains(&arg.split('=').next().unwrap_or(""))
+    });
+    let settings = [
+        (["--block"], "block.seconds", "30"),
+        (["--carry"], "block.carry", "1"),
+        (["--restart"], "block.restart", "4"),
+        (["--effort"], "core.effort", "fast"),
+    ];
+    let mut values = vec![];
+    for (flags, key, default) in settings {
+        values.push(opt(&mut args, &flags)?.unwrap_or(config(dir, key, default)?))
+    }
+    ensure!(
+        matches!(values[3].as_str(), "fast" | "max"),
+        "invalid effort"
+    );
+    let policy = object::Policy {
+        max_depth: config(dir, "core.keyframeInterval", "8")?
+            .parse::<u64>()?
+            .min(64) as u8,
+        try_gain: values[3] == "max",
+    };
+    let settings = audio::Settings {
+        seconds: values[0].parse()?,
+        carry: values[1].parse()?,
+        restart: values[2].parse()?,
+        policy,
+    };
+    let all = flag(&mut args, &["-A", "--all"]);
+    flag(&mut args, &["--"]);
+    let paths = if tracked || all {
+        vec![String::new()]
+    } else {
+        args.iter()
+            .map(|s| relative(dir, s))
+            .collect::<Result<Vec<_>>>()?
+    };
+    let mut names: BTreeSet<_> = idx.keys().cloned().collect();
+    if !tracked {
+        names.extend(untracked(dir, &idx)?)
+    }
+    ensure!(!paths.is_empty(), "specify paths to add");
+    for p in &paths {
+        ensure!(
+            p.is_empty() || names.iter().any(|s| selected(s, std::slice::from_ref(p))),
+            "path not found or ignored: {p}"
+        )
+    }
+    for name in names {
+        if !selected(&name, &paths) {
+            continue;
+        }
+        let path = work_path(dir, &name)?;
+        let old = idx.get(&name);
+        let conflict = old.is_some_and(|e| e.conflict);
+        if path.is_file() {
+            let (use_audio, exact) = attributes(dir, &name)?;
+            let change_format = old.is_some_and(|e| e.kind == "audio")
+                && (!use_audio || exact || override_settings);
+            if !change_format
+                && let Some(e) = old
+                && clean(dir, &name, e)?
+            {
+                continue;
+            }
+            let data = fs::read(&path)?;
+            let parent = old
+                .filter(|e| e.kind == "audio")
+                .map(|e| json_object(dir, &e.id, "audio"))
+                .transpose()?;
+            let audio = if use_audio {
+                audio::import(dir, &data, exact, settings, parent.as_ref())?
+            } else {
+                None
+            };
+            let exec = if cfg!(unix) {
+                executable(&path.metadata()?)
+            } else {
+                old.is_some_and(|e| e.exec)
+            };
+            let mut e = if let Some(k) = audio {
+                Entry::new("audio", k, exec)
+            } else {
+                let base = old.filter(|e| e.kind == "blob").map(|e| e.id.as_str());
+                Entry::new(
+                    "blob",
+                    object::store(dir, "blob", &data, base, policy)?,
+                    exec,
+                )
+            };
+            e.stat(&path, &data)?;
+            println!("  {name}: {} ({} bytes)", e.kind, e.size);
+            idx.insert(name.clone(), e);
+        } else {
+            idx.remove(&name);
+        }
+        if conflict {
+            merge::remove_sides(dir, &name)?
+        }
+    }
+    save(dir, &idx)
+}
+pub(super) fn materialize(dir: &Path, name: &str, e: &mut Entry) -> Result<()> {
+    let p = work_path(dir, name)?;
+    let data = e.bytes(dir)?;
+    atomic(&p, &data)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(
+            &p,
+            fs::Permissions::from_mode(if e.exec { 0o755 } else { 0o644 }),
+        )?;
+    }
+    e.stat(&p, &data)
+}
+pub(super) fn delete(dir: &Path, name: &str) -> Result<()> {
+    let p = work_path(dir, name)?;
+    if p.try_exists()? {
+        fs::remove_file(p)?
+    }
+    Ok(())
+}
+/// Check all new objects before the first work-tree mutation.
+pub(super) fn replace(dir: &Path, old: &Index, next: &mut Index, force: bool) -> Result<()> {
+    let mut on_disk = HashSet::new();
+    for (name, e) in next.iter_mut() {
+        let p = work_path(dir, name)?;
+        let key = if cfg!(windows) {
+            name.to_lowercase()
+        } else {
+            name.clone()
+        };
+        ensure!(on_disk.insert(key), "case collision: {name}");
+        if e.conflict {
+            continue;
+        }
+        if !force
+            && let Some(prev) = old.get(name)
+            && e == prev
+        {
+            *e = prev.clone();
+            continue;
+        }
+        ensure!(
+            old.contains_key(name) || !p.try_exists()?,
+            "would overwrite untracked {name}"
+        );
+        e.bytes(dir)?;
+    }
+    for name in old.keys() {
+        if !next.contains_key(name) {
+            delete(dir, name)?
+        }
+    }
+    for (name, e) in next.iter_mut() {
+        if !e.conflict && (force || old.get(name) != Some(e)) {
+            materialize(dir, name, e)?
+        }
+    }
+    save(dir, next)
+}
+fn status(dir: &Path) -> Result<()> {
+    let idx = index(dir)?;
+    let base = head(dir)?;
+    let mut dirty = false;
+    println!("On {}", branch(dir)?.as_deref().unwrap_or("detached HEAD"));
+    for name in idx.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
+        let entry = idx.get(name);
+        if entry.is_some_and(|e| e.conflict) {
+            println!("  unmerged: {name}");
+            dirty = true;
+            continue;
+        }
+        if entry != base.get(name) {
+            println!("  staged: {name}");
+            dirty = true
+        }
+        if let Some(e) = entry
+            && !clean(dir, name, e)?
+        {
+            println!("  unstaged: {name}");
+            dirty = true
+        }
+    }
+    for name in untracked(dir, &idx)? {
+        println!("  untracked: {name}");
+        dirty = true
+    }
+    for name in merge::side_names(dir)? {
+        println!("  merge side: {name}")
+    }
+    if !dirty {
+        println!("nothing to commit, working tree clean")
+    }
+    Ok(())
+}
+pub(super) fn restore(dir: &Path, mut args: Vec<String>) -> Result<()> {
+    let source = opt(&mut args, &["--source", "-s"])?;
+    let staged = flag(&mut args, &["--staged", "-S"]);
+    let work = flag(&mut args, &["--worktree", "-W"]) || !staged;
+    flag(&mut args, &["--"]);
+    let mut idx = index(dir)?;
+    let snap = if let Some(rev) = source {
+        snapshot(dir, Some(&resolve(dir, &rev)?))?
+    } else if staged {
+        head(dir)?
+    } else {
+        idx.clone()
+    };
+    let paths = args
+        .iter()
+        .map(|p| relative(dir, p))
+        .collect::<Result<Vec<_>>>()?;
+    let names: BTreeSet<_> = idx
+        .keys()
+        .chain(snap.keys())
+        .filter(|s| selected(s, &paths))
+        .cloned()
+        .collect();
+    ensure!(!names.is_empty(), "no matching paths");
+    for name in names {
+        if let Some(mut e) = snap.get(&name).cloned() {
+            ensure!(!e.conflict, "unresolved conflict: {name}");
+            if work {
+                materialize(dir, &name, &mut e)?
+            }
+            if staged || idx.get(&name) == Some(&e) {
+                idx.insert(name, e);
+            }
+        } else {
+            if work {
+                delete(dir, &name)?
+            }
+            if staged {
+                idx.remove(&name);
+            }
+        }
+    }
+    save(dir, &idx)
+}
+pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
+    match cmd {
+        "status" => status(dir),
+        "add" => stage(dir, args, false),
+        "restore" => restore(dir, args),
+        "rm" => {
+            let cached = flag(&mut args, &["--cached"]);
+            let force = flag(&mut args, &["-f", "--force"]);
+            let recursive = flag(&mut args, &["-r"]);
+            flag(&mut args, &["--"]);
+            let mut idx = index(dir)?;
+            let paths = args
+                .iter()
+                .map(|p| relative(dir, p))
+                .collect::<Result<Vec<_>>>()?;
+            let names: Vec<_> = idx
+                .keys()
+                .filter(|s| paths.contains(*s) || (recursive && selected(s, &paths)))
+                .cloned()
+                .collect();
+            ensure!(!names.is_empty(), "nothing to remove");
+            let base = head(dir)?;
+            for name in &names {
+                ensure!(
+                    cached
+                        || force
+                        || (base.get(name) == idx.get(name) && clean(dir, name, &idx[name])?),
+                    "local changes in {name}"
+                )
+            }
+            for name in names {
+                if !cached {
+                    delete(dir, &name)?
+                }
+                idx.remove(&name);
+            }
+            save(dir, &idx)
+        }
+        "mv" => {
+            ensure!(args.len() == 2, "usage: seri mv old new");
+            let a = relative(dir, &args[0])?;
+            let b = relative(dir, &args[1])?;
+            let mut idx = index(dir)?;
+            let e = idx.remove(&a).context("untracked source")?;
+            let dest = work_path(dir, &b)?;
+            ensure!(
+                !dest.try_exists()? && !idx.contains_key(&b),
+                "destination exists"
+            );
+            fs::create_dir_all(dest.parent().context("invalid destination")?)?;
+            fs::rename(work_path(dir, &a)?, dest)?;
+            idx.insert(b, e);
+            save(dir, &idx)
+        }
+        _ => bail!("unknown command"),
+    }
+}

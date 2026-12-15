@@ -1,7 +1,11 @@
 //! Staging, trees and working files. Tree and index paths are untrusted.
+mod status;
+mod transaction;
 use super::*;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
+pub(super) use status::renames;
+pub(super) use transaction::Changes;
 use unicode_normalization::UnicodeNormalization;
 
 #[derive(Default, Clone, Debug, Serialize, Deserialize)]
@@ -241,6 +245,18 @@ pub(super) fn write_tree(dir: &Path, idx: &Index) -> Result<String> {
 
 fn ignores(dir: &Path) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root(dir)?);
+    // Read user patterns last so an explicit !pattern can undo defaults.
+    for pattern in [
+        "*.pk",
+        "*.reapeaks",
+        "*.peak",
+        "*.asd",
+        "*.tmp",
+        ".DS_Store",
+        "Thumbs.db",
+    ] {
+        b.add_line(None, pattern)?;
+    }
     let file = root(dir)?.join(".seriignore");
     if file.is_file()
         && !file.is_symlink()
@@ -250,7 +266,7 @@ fn ignores(dir: &Path) -> Result<Gitignore> {
     }
     Ok(b.build()?)
 }
-fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
+pub(super) fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
     let file = root(dir)?.join(".seriattributes");
     let (mut audio, mut exact) = (true, false);
     if file.is_file() && !file.is_symlink() {
@@ -318,7 +334,7 @@ fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
     }
     Ok(paths)
 }
-fn clean(dir: &Path, name: &str, e: &Entry) -> Result<bool> {
+pub(super) fn clean(dir: &Path, name: &str, e: &Entry) -> Result<bool> {
     let p = work_path(dir, name)?;
     if e.conflict || !p.is_file() {
         return Ok(false);
@@ -345,6 +361,7 @@ pub(super) fn require_clean(dir: &Path, idx: &Index) -> Result<()> {
 }
 pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<()> {
     let mut idx = index(dir)?;
+    let committed = head(dir)?;
     let override_settings = args.iter().any(|arg| {
         ["--block", "--carry", "--restart"].contains(&arg.split('=').next().unwrap_or(""))
     });
@@ -376,7 +393,7 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
     };
     let all = flag(&mut args, &["-A", "--all"]);
     flag(&mut args, &["--"]);
-    let paths = if tracked || all {
+    let paths = if tracked || (all && args.is_empty()) {
         vec![String::new()]
     } else {
         args.iter()
@@ -394,13 +411,16 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
             "path not found or ignored: {p}"
         )
     }
+    let mut changes = Changes::default();
     for name in names {
         if !selected(&name, &paths) {
             continue;
         }
         let path = work_path(dir, &name)?;
         let old = idx.get(&name);
-        let conflict = old.is_some_and(|e| e.conflict);
+        if let Some(e) = old.filter(|e| e.conflict) {
+            merge::clean_previews(dir, &name, e, &mut changes)?;
+        }
         if path.is_file() {
             let (use_audio, exact) = attributes(dir, &name)?;
             let change_format = old.is_some_and(|e| e.kind == "audio")
@@ -412,7 +432,8 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
                 continue;
             }
             let data = fs::read(&path)?;
-            let parent = old
+            let parent = committed
+                .get(&name)
                 .filter(|e| e.kind == "audio")
                 .map(|e| json_object(dir, &e.id, "audio"))
                 .transpose()?;
@@ -429,7 +450,10 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
             let mut e = if let Some(k) = audio {
                 Entry::new("audio", k, exec)
             } else {
-                let base = old.filter(|e| e.kind == "blob").map(|e| e.id.as_str());
+                let base = committed
+                    .get(&name)
+                    .filter(|e| e.kind == "blob")
+                    .map(|e| e.id.as_str());
                 Entry::new(
                     "blob",
                     object::store(dir, "blob", &data, base, policy)?,
@@ -437,40 +461,29 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
                 )
             };
             e.stat(&path, &data)?;
-            println!("  {name}: {} ({} bytes)", e.kind, e.size);
+            if !tracked {
+                outln!("  {name}: {} ({} bytes)", e.kind, e.size);
+            }
             idx.insert(name.clone(), e);
         } else {
             idx.remove(&name);
         }
-        if conflict {
-            merge::remove_sides(dir, &name)?
-        }
     }
-    save(dir, &idx)
+    changes.commit(dir, &mut idx)
 }
-pub(super) fn materialize(dir: &Path, name: &str, e: &mut Entry) -> Result<()> {
-    let p = work_path(dir, name)?;
-    let data = e.bytes(dir)?;
-    atomic(&p, &data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            &p,
-            fs::Permissions::from_mode(if e.exec { 0o755 } else { 0o644 }),
-        )?;
-    }
-    e.stat(&p, &data)
-}
-pub(super) fn delete(dir: &Path, name: &str) -> Result<()> {
-    let p = work_path(dir, name)?;
-    if p.try_exists()? {
-        fs::remove_file(p)?
-    }
-    Ok(())
-}
-/// Check all new objects before the first work-tree mutation.
+
 pub(super) fn replace(dir: &Path, old: &Index, next: &mut Index, force: bool) -> Result<()> {
+    replace_with(dir, old, next, force, Changes::default())
+}
+
+/// Include the conflict previews in the same transaction as the tracked files.
+pub(super) fn replace_with(
+    dir: &Path,
+    old: &Index,
+    next: &mut Index,
+    force: bool,
+    mut changes: Changes,
+) -> Result<()> {
     let mut on_disk = HashSet::new();
     for (name, e) in next.iter_mut() {
         let p = work_path(dir, name)?;
@@ -492,56 +505,16 @@ pub(super) fn replace(dir: &Path, old: &Index, next: &mut Index, force: bool) ->
         }
         ensure!(
             old.contains_key(name) || !p.try_exists()?,
-            "would overwrite untracked {name}"
+            "error: The following untracked working tree files would be overwritten by checkout:\n\t{name}\nPlease move or remove them before you switch branches.\nAborting"
         );
-        e.bytes(dir)?;
+        changes.write(name, e)?;
     }
     for name in old.keys() {
         if !next.contains_key(name) {
-            delete(dir, name)?
+            changes.remove(name)?;
         }
     }
-    for (name, e) in next.iter_mut() {
-        if !e.conflict && (force || old.get(name) != Some(e)) {
-            materialize(dir, name, e)?
-        }
-    }
-    save(dir, next)
-}
-fn status(dir: &Path) -> Result<()> {
-    let idx = index(dir)?;
-    let base = head(dir)?;
-    let mut dirty = false;
-    println!("On {}", branch(dir)?.as_deref().unwrap_or("detached HEAD"));
-    for name in idx.keys().chain(base.keys()).collect::<BTreeSet<_>>() {
-        let entry = idx.get(name);
-        if entry.is_some_and(|e| e.conflict) {
-            println!("  unmerged: {name}");
-            dirty = true;
-            continue;
-        }
-        if entry != base.get(name) {
-            println!("  staged: {name}");
-            dirty = true
-        }
-        if let Some(e) = entry
-            && !clean(dir, name, e)?
-        {
-            println!("  unstaged: {name}");
-            dirty = true
-        }
-    }
-    for name in untracked(dir, &idx)? {
-        println!("  untracked: {name}");
-        dirty = true
-    }
-    for name in merge::side_names(dir)? {
-        println!("  merge side: {name}")
-    }
-    if !dirty {
-        println!("nothing to commit, working tree clean")
-    }
-    Ok(())
+    changes.commit(dir, next)
 }
 pub(super) fn restore(dir: &Path, mut args: Vec<String>) -> Result<()> {
     let source = opt(&mut args, &["--source", "-s"])?;
@@ -567,29 +540,34 @@ pub(super) fn restore(dir: &Path, mut args: Vec<String>) -> Result<()> {
         .cloned()
         .collect();
     ensure!(!names.is_empty(), "no matching paths");
+    let mut changes = Changes::default();
     for name in names {
-        if let Some(mut e) = snap.get(&name).cloned() {
+        if let Some(e) = snap.get(&name).cloned() {
             ensure!(!e.conflict, "unresolved conflict: {name}");
             if work {
-                materialize(dir, &name, &mut e)?
+                changes.write(&name, &e)?;
             }
             if staged || idx.get(&name) == Some(&e) {
                 idx.insert(name, e);
             }
         } else {
             if work {
-                delete(dir, &name)?
+                changes.remove(&name)?;
             }
             if staged {
                 idx.remove(&name);
             }
         }
     }
-    save(dir, &idx)
+    changes.commit(dir, &mut idx)
 }
 pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
     match cmd {
-        "status" => status(dir),
+        "status" => {
+            let short = flag(&mut args, &["--short", "-s"]);
+            ensure!(args.is_empty(), "usage: seri status [-s | --short]");
+            status::show(dir, short)
+        }
         "add" => stage(dir, args, false),
         "restore" => restore(dir, args),
         "rm" => {
@@ -617,13 +595,22 @@ pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
                     "local changes in {name}"
                 )
             }
-            for name in names {
+            let mut changes = Changes::default();
+            for name in &names {
                 if !cached {
-                    delete(dir, &name)?
+                    changes.remove(name)?;
                 }
-                idx.remove(&name);
+                if let Some(old) = idx.remove(name)
+                    && !cached
+                {
+                    merge::clean_previews(dir, name, &old, &mut changes)?;
+                }
             }
-            save(dir, &idx)
+            changes.commit(dir, &mut idx)?;
+            for name in names {
+                outln!("rm '{name}'");
+            }
+            Ok(())
         }
         "mv" => {
             ensure!(args.len() == 2, "usage: seri mv old new");
@@ -636,10 +623,8 @@ pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
                 !dest.try_exists()? && !idx.contains_key(&b),
                 "destination exists"
             );
-            fs::create_dir_all(dest.parent().context("invalid destination")?)?;
-            fs::rename(work_path(dir, &a)?, dest)?;
-            idx.insert(b, e);
-            save(dir, &idx)
+            idx.insert(b.clone(), e);
+            transaction::rename(dir, &a, &b, &idx)
         }
         _ => bail!("unknown command"),
     }

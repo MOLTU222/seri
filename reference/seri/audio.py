@@ -12,6 +12,7 @@ audio object (canonical JSON):
 """
 import time
 
+import re
 import numpy as np
 from scipy.signal import fftconvolve
 
@@ -22,6 +23,11 @@ from .objects import PCM, ObjectError, is_id
 HOP = 480
 
 
+def _int(v):
+    """A JSON integer (true/false are not integers)."""
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def check_audio(a):
     need = {'format', 'parts', 'frames', 'block', 'carry', 'restart', 'blocks', 'lens', 'file'}
     if set(a) != need:
@@ -30,16 +36,21 @@ def check_audio(a):
     if f.get('kind') not in ('wav', 'aiff', 'flac') or f.get('sample') not in ('i', 'f'):
         raise ObjectError('bad audio format')
     ch = f.get('channels')
-    if not isinstance(ch, int) or not 1 <= ch <= 64 or not isinstance(a['frames'], int) or a['block'] < 1:
+    if not _int(ch) or not 1 <= ch <= 64 or not _int(a['frames']) or not _int(a['block']) or a['block'] < 1:
         raise ObjectError('bad audio shape')
     if (a['parts'] is None) != (f['kind'] == 'flac') or (a['parts'] is not None and not is_id(a['parts'])):
         raise ObjectError('bad audio parts')
     lens = a['lens']
     if (not isinstance(lens, list) or len(lens) != len(a['blocks']) or
-            not all(isinstance(v, int) and v >= 1 for v in lens) or sum(lens) != a['frames']):
+            not all(_int(v) and v >= 1 for v in lens) or sum(lens) != a['frames']):
         raise ObjectError('bad audio block lengths')
     if any(len(b) != ch or not all(is_id(i) for i in b) for b in a['blocks']):
         raise ObjectError('bad audio block table')
+    fl = a['file']
+    if (not isinstance(fl, dict) or set(fl) != {'sha256', 'size', 'exact'} or not isinstance(fl['sha256'], str) or
+            not re.fullmatch(r'[0-9a-f]{64}', fl['sha256']) or not _int(fl['size']) or fl['size'] < 0 or
+            fl['exact'] not in ('bytes', 'samples')):
+        raise ObjectError('bad audio file record')
 
 
 def block_starts(a):

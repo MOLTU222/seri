@@ -6,6 +6,8 @@ use std::{fs, path::Path, process::Command};
 fn cli(dir: &Path, args: &[&str], expected: bool) {
     let result = Command::new(env!("CARGO_BIN_EXE_seri"))
         .current_dir(dir)
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
         .args(args)
         .output()
         .unwrap();
@@ -20,6 +22,7 @@ fn signing_policy_never_silently_downgrades_requested_signatures() {
     let dir = temp.path();
     let head = dir.join(".seri/refs/heads/main");
     cli(dir, &["init"], true);
+    cli(dir, &["config", "user.name", "Tester"], true);
     cli(dir, &["commit", "--allow-empty", "-S", "-m", "test"], false);
     assert!(!head.exists());
 
@@ -69,6 +72,7 @@ fn both_signed_types_reject_malformed_signature_fields() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     cli(dir, &["init"], true);
+    cli(dir, &["config", "user.name", "Tester"], true);
     cli(dir, &["commit", "--allow-empty", "-m", "base"], true);
     cli(dir, &["tag", "-m", "mix", "take"], true);
     let repo = dir.join(".seri");
@@ -97,6 +101,7 @@ fn an_unknown_signature_is_readable_but_untrusted() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     cli(dir, &["init"], true);
+    cli(dir, &["config", "user.name", "Tester"], true);
     cli(dir, &["commit", "--allow-empty", "-m", "base"], true);
     let repo = dir.join(".seri");
     let original = fs::read_to_string(repo.join("refs/heads/main"))?;

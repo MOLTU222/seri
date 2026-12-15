@@ -228,8 +228,13 @@ pub(super) fn candidates(
     trials.extend(candidate::<ORDER>(&src, target, None, max, None));
     if allow_poly && target.len() >= 4 * POLY_ORDER {
         let linear = trials.first().map(|(_, values)| values.as_slice());
-        if linear.is_none_or(|r| r.iter().any(|v| v.abs() > 2))
-            && let Some(candidate) = candidate::<POLY_ORDER>(&src, target, None, max, linear)
+        // A one-bit bias can affect nearly half the samples after an EQ
+        // export. Skip small errors only when they are also sparse. Dense
+        // low-level errors benefit from the larger fitting sample.
+        let small = linear.filter(|r| r.iter().all(|v| v.abs() <= 2));
+        if small.is_none_or(|r| r.iter().filter(|&&v| v != 0).count() > r.len() / 4)
+            && let Some(candidate) =
+                candidate::<POLY_ORDER>(&src, target, None, max || small.is_some(), linear)
         {
             trials.push(candidate);
         }
@@ -280,6 +285,27 @@ mod tests {
         assert_eq!(gain.0["g"].as_array().unwrap().len(), 10);
         let cost = |v: &[i32]| v.iter().map(|r| i64::from(r.abs())).sum::<i64>();
         assert!(cost(&gain.1) < cost(&trials[0].1) / 10);
+    }
+
+    #[test]
+    fn frequent_one_unit_errors_still_try_polynomial_prediction() {
+        let mut state = 7_u32;
+        let base = (0..48000)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state as i32) >> 9
+            })
+            .collect::<Vec<_>>();
+        let target = base
+            .iter()
+            .map(|&x| x + i32::from(i64::from(x) * i64::from(x) >= (1 << 43)))
+            .collect::<Vec<_>>();
+        let trials = candidates(&base, &target, false, true);
+        let nonzero = |r: &[i32]| r.iter().filter(|&&v| v != 0).count();
+        let linear = &trials[0].1;
+        assert!(linear.iter().all(|x| x.abs() <= 2));
+        assert_eq!(trials[1].0["m"], 7);
+        assert!(nonzero(&trials[1].1) < nonzero(linear));
     }
 
     #[test]

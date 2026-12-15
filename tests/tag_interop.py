@@ -33,6 +33,7 @@ def check(label, writer, receiver):
                 raise AssertionError(f"{label} {args}: {result.stdout} {result.stderr}")
 
         run("init")
+        run("config", "user.name", "Test Recorder")
         run("init", "--bare", "../shared", program=receiver)
         run("remote", "add", "origin", "studio:../shared")
         (repo / "session.txt").write_text("take1", encoding="utf-8")

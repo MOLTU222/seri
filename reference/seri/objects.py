@@ -127,8 +127,10 @@ def check_name(name):
 
 def check_sig(o):
     """Optional signature: {"format": name, "value": text}. Whether it verifies is not part of validity."""
-    s = o.get('sig')
-    if s is not None and (not isinstance(s, dict) or set(s) != {'format', 'value'} or
+    if 'sig' not in o:
+        return
+    s = o['sig']
+    if (not isinstance(s, dict) or set(s) != {'format', 'value'} or
                           not isinstance(s['format'], str) or not s['format'] or not isinstance(s['value'], str)):
         raise ObjectError('bad signature field')
 

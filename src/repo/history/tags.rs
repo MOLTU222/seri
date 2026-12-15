@@ -22,24 +22,14 @@ pub(super) fn run(dir: &Path, args: Vec<String>) -> Result<()> {
             "-s" | "--sign" => signing = Some(true),
             "--no-sign" => signing = Some(false),
             "-m" | "--message" => message = Some(args.next().context("tag message required")?),
-            _ if arg.starts_with("-n") => {
+            "-n" => {
                 list = true;
-                let count = if arg == "-n" {
-                    args.next_if(|s| !s.starts_with('-'))
-                } else {
-                    Some(arg.strip_prefix("-n=").unwrap_or(&arg[2..]).to_owned())
-                };
-                lines = count
+                lines = args
+                    .next_if(|s| !s.starts_with('-'))
                     .as_deref()
                     .unwrap_or("1")
                     .parse::<usize>()
                     .context("invalid tag line count")?;
-            }
-            _ if arg.starts_with("--message=") => {
-                message = Some(arg["--message=".len()..].to_owned())
-            }
-            _ if arg.starts_with("-m") => {
-                message = Some(arg[2..].trim_start_matches('=').to_owned())
             }
             _ if arg.starts_with('-') => bail!("unknown tag option: {arg}"),
             _ => names.push(arg),
@@ -58,7 +48,7 @@ pub(super) fn run(dir: &Path, args: Vec<String>) -> Result<()> {
                 errors.push(format!("{name}: {error:#}"));
             }
         }
-        ensure!(errors.is_empty(), "{}", errors.join("\n"));
+        ensure!(errors.is_empty(), "error: {}", errors.join("\nerror: "));
         return Ok(());
     }
     if list || names.is_empty() {
@@ -88,7 +78,7 @@ fn remove(dir: &Path, name: &str) -> Result<()> {
     let reference = format!("refs/tags/{name}");
     let id = read_ref(dir, &reference)?.context("tag not found")?;
     write_ref(dir, &reference, None, "tag: deleted")?;
-    println!("Deleted tag '{name}' (was {})", &id[..10]);
+    outln!("Deleted tag '{name}' (was {})", &id[..10]);
     Ok(())
 }
 
@@ -106,12 +96,12 @@ fn show(dir: &Path, patterns: &[String], limit: usize) -> Result<()> {
             );
             let data = parse(&obj.data)?;
             let mut lines = string(&data["message"])?.trim().lines().take(limit);
-            println!("{name:15} {}", lines.next().unwrap_or_default());
+            outln!("{name:15} {}", lines.next().unwrap_or_default());
             for line in lines {
-                println!("{:20}{line}", "");
+                outln!("{:20}{line}", "");
             }
         } else {
-            println!("{name}");
+            outln!("{name}");
         }
     }
     Ok(())

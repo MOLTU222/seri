@@ -1,0 +1,58 @@
+--version
+help
+help commit
+commit -h
+init
+config user.name
+config user.email "recorder@example.invalid"
+config --global user.name Recorder
+config user.name Recorder
+!copy mix_v1.wav mix.wav
+add .
+status
+commit -m "v1"
+status
+log
+!copy mix_v2.wav mix.wav
+diff
+add mix.wav
+diff --cached
+status
+restore --staged mix.wav
+status
+restore mix.wav
+status
+switch -c alt
+!copy mix_v3.wav mix.wav
+commit -a -m "v3 sat"
+switch main
+!copy mix_v2.wav mix.wav
+commit -a -m "v2 fade"
+merge alt
+status
+merge --abort
+merge alt
+!copy mix_v2.wav mix.wav
+add mix.wav
+commit -m "merge: take main"
+log --oneline --graph
+log --oneline
+branch -d alt
+branch
+log -1
+log HEAD~1..HEAD --oneline
+log -- mix.wav
+show --oneline -s
+checkout HEAD~1
+status
+switch -
+switch main
+[.] clone work clone2
+[clone2] log --oneline
+[clone2] remote -v
+[clone2] branch -a
+[clone2] status
+push
+fsck
+gc
+count-objects -v

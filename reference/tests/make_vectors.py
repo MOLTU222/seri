@@ -151,7 +151,7 @@ def main():
     p2 = st.put_pcm(PCM('i', 24, b[3000:8000]))[0]
     aud = {'format': {'kind': 'flac', 'sample': 'i', 'bits': 24, 'rate': 48000, 'channels': 1},
            'parts': None, 'frames': 8000, 'block': 1440000, 'carry': 48000, 'restart': 4,
-           'blocks': [[p1], [p2]], 'lens': [3000, 5000], 'file': {'sha256': '0' * 64, 'size': 0, 'exact': False}}
+           'blocks': [[p1], [p2]], 'lens': [3000, 5000], 'file': {'sha256': '0' * 64, 'size': 0, 'exact': 'samples'}}
     add_good(st.put_json('audio', aud), 'audio object with blocks of different lengths (lens)')
 
     # ---- hand-made diffs: reach every branch of B.4/B.5 the encoder may not choose by itself ----
@@ -279,6 +279,19 @@ def main():
                                  {'t': 'COPY', 'n': 2000, 'b': -500, 'm': 7, 'ma': ma, 'ar': [0] * 16, 'mp': mp}]},
                         [small(6000), small(2000)], [small(300, 50000)]))
 
+    # model 7 at the edge: x = -2^23 gives e_p = +2^23 (one past 24-bit); intermediate terms are not clipped,
+    # coefficients of exactly 2^30 are allowed, and the sum is clipped only once at the end
+    edge = np.array([-(1 << 23), (1 << 23) - 1, -(1 << 23), 0, 4000000, -(1 << 23)] * 500, np.int64)
+    eid = st.put_pcm(PCM('i', 24, edge))[0]
+    emp = [0] * 56
+    emp[28 + 3], emp[42 + 3], emp[3], emp[49 + 2] = -(1 << 30), 1 << 30, 1 << 29, -(1 << 28)
+    ema = [0] * 33
+    ema[16] = 1 << 26
+    put_crafted('model 7 at the 24-bit edge (x = -2^23, coefficients of exactly 2^30)',
+                {'cat': [eid], 'off': 0, 'len': len(edge)},
+                pack({'ops': [{'t': 'COPY', 'n': 2900, 'b': 50, 'm': 7, 'ma': ema, 'ar': [0] * 16, 'mp': emp}]},
+                     [np.zeros(2900, np.int64)]))
+
     # ---- hand-made records that must be refused ----
     def bad_record(why, otype, enc, deps, params, payload, as_if=None):
         """as_if: (base spec, a valid diff, bits) whose result a decoder that skipped the rule would
@@ -367,7 +380,10 @@ def main():
     bad.append({'id': ncid, 'why': 'tree JSON not in canonical form', 'level': 'object'})
     for why, obj, typ in (
             ('audio lens do not add up to frames', dict(aud, lens=[3000, 4999]), 'audio'),
-            ('commit sig without a value', dict(cobj, sig={'format': 'ssh'}), 'commit')):
+            ('commit sig without a value', dict(cobj, sig={'format': 'ssh'}), 'commit'),
+            ('audio lens holding true instead of an integer', dict(aud, lens=[True, 7999]), 'audio'),
+            ('audio file.exact that is not bytes or samples', dict(aud, file=dict(aud['file'], exact=False)), 'audio'),
+            ('commit sig that is null', dict(cobj, sig=None), 'commit')):
         raw = canonical_json(obj)
         oid_ = object_id(typ, raw)
         st.write_record(oid_, typ, 'raw', [], {}, _z.ZstdCompressor().compress(raw))

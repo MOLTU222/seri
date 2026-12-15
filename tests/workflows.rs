@@ -4,6 +4,8 @@ use std::{fs, path::Path, process::Command};
 fn output(dir: &Path, args: &[&str], success: bool) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_seri"))
         .current_dir(dir)
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
         .args(args)
         .output()
         .unwrap();
@@ -26,6 +28,7 @@ fn fail(dir: &Path, args: &[&str]) {
 
 fn start(dir: &Path) {
     ok(dir, &["init"]);
+    ok(dir, &["config", "user.name", "Tester"]);
     fs::write(dir.join("memo.txt"), "base\n").unwrap();
     ok(dir, &["add", "."]);
     ok(dir, &["commit", "-m", "base"]);
@@ -300,6 +303,7 @@ fn gc_preserves_unreadable_extensions_and_their_bases() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
     ok(dir, &["init"]);
+    ok(dir, &["config", "user.name", "Tester"]);
     let repo = dir.join(".seri");
     let base = object::put(&repo, "blob", b"base").unwrap();
     let id = object::put(&repo, "blob", b"custom").unwrap();
@@ -355,6 +359,7 @@ fn unicode_tags_and_nonbare_protection() {
     let copy = dir.join("copy");
     ok(&copy, &["show", "納品"]);
     ok(&copy, &["remote", "add", "worktree", "../music project"]);
+    ok(&copy, &["config", "user.name", "Tester"]);
     ok(&copy, &["commit", "--allow-empty", "-m", "another"]);
     fail(&copy, &["push", "worktree", "main", "--force"]);
     ok(&copy, &["remote", "remove", "worktree"]);
@@ -392,7 +397,8 @@ fn paths_and_staging_are_isolated() {
     fs::write(dir.join("memo.txt"), b"staged").unwrap();
     ok(dir, &["add", "memo.txt"]);
     fs::write(dir.join("memo.txt"), b"working copy").unwrap();
-    fail(dir, &["switch", "other"]);
+    ok(dir, &["switch", "other"]);
+    ok(dir, &["switch", "main"]);
     assert_eq!(fs::read(dir.join("memo.txt")).unwrap(), b"working copy");
     ok(dir, &["restore", "memo.txt"]);
     assert_eq!(fs::read(dir.join("memo.txt")).unwrap(), b"staged");

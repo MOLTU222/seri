@@ -6,11 +6,16 @@ permissions:
   contents: read
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
-      SERI_BIN: ${{ github.workspace }}/target/release/seri
+      RUSTUP_TOOLCHAIN: stable
       PYTHONUTF8: "1"
       OPENBLAS_NUM_THREADS: "1"
     steps:
@@ -18,34 +23,61 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-          rustup default stable
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Run Rust tests including the seri and FLAC vectors
+      - name: Run Rust tests including 37 good, 30 bad and 3 FLAC vectors
         run: cargo test --locked
-      - run: cargo build --release --locked
 
+      - name: Build the CLI for Python interoperability tests
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked
+          echo "SERI_BIN=$GITHUB_WORKSPACE/target/release/seri" >> "$GITHUB_ENV"
       - uses: actions/setup-python@v6
+        if: runner.os == 'Linux'
         with:
           python-version: "3.12"
       - name: Install audio tools and reference dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg libsndfile1 openssh-client
           python -m pip install numpy scipy soundfile zstandard cryptography
+      - name: Configure the test identity for reference fixtures
+        if: runner.os == 'Linux'
+        run: |
+          "$SERI_BIN" config --global user.name "Test Recorder"
+          "$SERI_BIN" config --global user.email "test@example.invalid"
       - name: End-to-end tests
+        if: runner.os == 'Linux'
         run: python reference/tests/e2e.py
       - name: Remote tests
+        if: runner.os == 'Linux'
         run: python reference/tests/remote_test.py
       - name: Tag and ref tests
+        if: runner.os == 'Linux'
         run: python reference/tests/tag_test.py
       - name: Repository extensions and SSH signatures
+        if: runner.os == 'Linux'
         run: |
           umask 077
           python reference/tests/sign_test.py
       - name: Tag updates between implementations
+        if: runner.os == 'Linux'
         run: python tests/tag_interop.py
+      - name: CLI identities, revision syntax and early pipe close
+        if: runner.os == 'Linux'
+        env:
+          PYTHONPATH: ${{ github.workspace }}/tests
+        run: |
+          if [ -f ux/verify_cli.py ]; then
+            python ux/verify_cli.py
+          elif [ -f tests/ux/verify_cli.py ]; then
+            python tests/ux/verify_cli.py
+          else
+            echo "CLI verifier is not included in this distribution."
+          fi
       - name: Python and Rust interoperability
+        if: runner.os == 'Linux'
         run: python tests/interop.py

@@ -235,13 +235,17 @@ class Connection:
     def refs(self):
         info = self.server.refs() if self.kind == 'path' else self._ask({'op': 'refs'})
         from .repo import FORMAT, check_extensions, RepoError
-        if info.get('format', FORMAT) != FORMAT:
-            raise RemoteError(f'the remote uses repository format {info.get("format")}; a newer seri is needed')
+        fmt = info.get('format', FORMAT)                # absent -> 1; present must be exactly the integer 1
+        if type(fmt) is not int or fmt != FORMAT:
+            raise RemoteError(f'the remote uses repository format {fmt!r}; a newer seri is needed')
+        ext = info.get('extensions', {})
+        if not isinstance(ext, dict):
+            raise RemoteError('the remote sent a bad extensions list')
         try:
-            check_extensions(info.get('extensions'))
+            check_extensions(ext)
         except RepoError as e:
             raise RemoteError(f'the remote: {e}')
-        if (info.get('extensions') or {}).get('objectformat', 'sha256') != 'sha256':
+        if {k.lower(): v for k, v in ext.items()}.get('objectformat', 'sha256') != 'sha256':
             raise RemoteError('the remote uses a different object format')
         return info
 

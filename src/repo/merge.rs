@@ -42,19 +42,17 @@ pub(super) fn side_names(dir: &Path) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn clean_previews(dir: &Path, name: &str, entry: &Entry) -> Result<()> {
+pub(super) fn clean_previews(
+    dir: &Path,
+    name: &str,
+    entry: &Entry,
+    changes: &mut Changes,
+) -> Result<()> {
     for (side, e) in previews(dir, name, entry)? {
         let path = work_path(dir, &side)?;
         if path.is_file() && fs::read(&path)? == e.bytes(dir)? {
-            fs::remove_file(path)?;
+            changes.remove(&side)?;
         }
-    }
-    Ok(())
-}
-
-pub(super) fn remove_sides(dir: &Path, name: &str) -> Result<()> {
-    if let Some(entry) = index(dir)?.get(name) {
-        clean_previews(dir, name, entry)?;
     }
     Ok(())
 }
@@ -97,34 +95,33 @@ pub(super) fn choose(dir: &Path, args: &[String]) -> Result<()> {
                 .sides
                 .get(which)
                 .with_context(|| format!("unknown side {which} for {name}"))?;
-            if let Some(v) = value {
-                v.bytes(dir)?;
-            }
             resolved.push((name.clone(), value.clone()));
         }
     }
     ensure!(!resolved.is_empty(), "no matching conflicts");
+    let mut changes = Changes::default();
     for (name, value) in resolved {
         let old = idx.remove(&name).context("missing conflict")?;
-        if let Some(mut e) = value {
-            materialize(dir, &name, &mut e)?;
+        if let Some(e) = value {
+            changes.write(&name, &e)?;
             idx.insert(name.clone(), e);
         } else {
-            delete(dir, &name)?;
+            changes.remove(&name)?;
         }
-        clean_previews(dir, &name, &old)?;
+        clean_previews(dir, &name, &old, &mut changes)?;
     }
-    save(dir, &idx)
+    changes.commit(dir, &mut idx)
 }
 
 fn abort(dir: &Path) -> Result<()> {
     ensure!(dir.join("MERGE_HEAD").is_file(), "no merge in progress");
     let idx = index(dir)?;
     let mut original = head(dir)?;
+    let mut changes = Changes::default();
     for (name, e) in &idx {
-        clean_previews(dir, name, e)?;
+        clean_previews(dir, name, e, &mut changes)?;
     }
-    replace(dir, &idx, &mut original, true)?;
+    replace_with(dir, &idx, &mut original, true, changes)?;
     fs::remove_file(dir.join("MERGE_HEAD"))?;
     if dir.join("MERGE_MSG").try_exists()? {
         fs::remove_file(dir.join("MERGE_MSG"))?;
@@ -295,7 +292,7 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
         names.push(name);
     }
     if heads.is_empty() {
-        println!("Already up to date");
+        outln!("Already up to date.");
         return Ok(());
     }
     if let [id] = heads.as_slice()
@@ -305,7 +302,7 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
         let mut next = snapshot(dir, Some(id))?;
         replace(dir, &idx, &mut next, false)?;
         advance(dir, id, "merge: fast-forward")?;
-        println!("Fast-forward");
+        outln!("Fast-forward");
         return Ok(());
     }
     ensure!(!ff_only, "cannot fast-forward");
@@ -321,7 +318,7 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
         combine(dir, &base, &sides)?
     };
 
-    let mut side_files = BTreeMap::new();
+    let mut changes = Changes::default();
     let mut conflicts = Vec::new();
     for (name, e) in &result {
         if e.conflict {
@@ -332,35 +329,29 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
             conflicts.push(name.clone());
             for (side, entry) in previews(dir, name, e)? {
                 ensure!(
-                    !result.contains_key(&side)
-                        && !work_path(dir, &side)?.try_exists()?
-                        && !side_files.contains_key(&side),
+                    !result.contains_key(&side) && !work_path(dir, &side)?.try_exists()?,
                     "merge side file already exists: {side}"
                 );
-                entry.bytes(dir)?;
-                side_files.insert(side, entry);
+                changes.write(&side, &entry)?;
             }
         }
     }
-    replace(dir, &idx, &mut result, false)?;
+    replace_with(dir, &idx, &mut result, false, changes)?;
     atomic(
         &dir.join("MERGE_HEAD"),
         (heads.join("\n") + "\n").as_bytes(),
     )?;
     atomic(&dir.join("MERGE_MSG"), message.as_bytes())?;
-    for (path, mut e) in side_files {
-        materialize(dir, &path, &mut e)?;
-    }
     if !conflicts.is_empty() {
         for name in conflicts {
-            println!("CONFLICT: {name}")
+            outln!("CONFLICT: {name}")
         }
         bail!("resolve conflicts and commit, or use merge --abort");
     }
     if pause {
         return Ok(());
     }
-    history::commit(dir, vec!["-m".to_owned(), message])
+    history::commit(dir, vec![format!("-m={message}")])
 }
 
 #[cfg(test)]

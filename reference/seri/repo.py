@@ -117,11 +117,18 @@ def _now():
 
 
 def check_extensions(ext):
-    for k, v in (ext or {}).items():
+    if ext is None:
+        ext = {}
+    if not isinstance(ext, dict):
+        raise RepoError('bad extensions list')
+    for k, v in ext.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise RepoError('bad extensions list')
+        k = k.lower()                                   # names: ASCII case-insensitive; values: exact
         if k not in KNOWN_EXTENSIONS:
             raise RepoError(f"this repository uses the extension '{k}', which this seri does not know; "
                             f'a newer seri is needed')
-        if v.lower() not in KNOWN_EXTENSIONS[k]:
+        if v not in KNOWN_EXTENSIONS[k]:
             raise RepoError(f"this repository uses {k} = {v}, which this seri does not support")
 
 

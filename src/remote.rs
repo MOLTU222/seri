@@ -96,9 +96,10 @@ fn remote(dir: &Path, args: &[String]) -> Result<()> {
                     .and_then(|s| s.strip_suffix('"'))
                 {
                     if args.is_empty() {
-                        println!("{name}");
+                        outln!("{name}");
                     } else {
-                        println!("{name}\t{}", url(dir, name)?);
+                        let address = url(dir, name)?;
+                        outln!("{name}\t{address} (fetch)\n{name}\t{address} (push)");
                     }
                 }
             }
@@ -109,6 +110,8 @@ fn remote(dir: &Path, args: &[String]) -> Result<()> {
 }
 
 pub(crate) fn lock(dir: &Path) -> Result<File> {
+    // The lock belongs to the open handle. Keep the file so concurrent
+    // openers cannot acquire independent locks on different inodes.
     let file = File::options()
         .read(true)
         .write(true)
@@ -284,7 +287,7 @@ fn fetch_from(
     for (path, id) in updates {
         object::atomic(&path, format!("{id}\n").as_bytes())?;
     }
-    println!("Fetched {n} objects from {name}");
+    outln!("Fetched {n} objects from {name}");
     Ok(tips)
 }
 
@@ -396,7 +399,7 @@ fn push(dir: &Path, name: &str, requested: Option<&str>, tags: bool, force: bool
     if let Some((path, tip)) = track {
         object::atomic(&path, format!("{tip}\n").as_bytes())?;
     }
-    println!("Pushed {} objects to {name}", ids.len());
+    outln!("Pushed {} objects to {name}", ids.len());
     ensure!(rejected.is_empty(), "rejected: {}", rejected.join("\n"));
     Ok(())
 }
@@ -435,7 +438,7 @@ fn push_delete(dir: &Path, name: &str, target: &str) -> Result<()> {
     {
         fs::remove_file(path)?;
     }
-    println!("Deleted {reference} from {name}");
+    outln!("Deleted {reference} from {name}");
     Ok(())
 }
 
@@ -459,10 +462,6 @@ fn clone_repo(cwd: &Path, address: &str, target: Option<&str>) -> Result<()> {
     let (peer, tips) = advertise(&wire::location(address)?)?;
     fs::create_dir_all(&root)?;
     let dir = repo::init(&root, false)?;
-    let ignore = root.join(".seriignore");
-    if ignore.is_file() {
-        fs::remove_file(ignore)?;
-    }
     add_remote(&dir, "origin", address)?;
     let remote = fetch_from(&dir, "origin", peer, tips)?;
     match remote.head {

@@ -1,0 +1,52 @@
+status
+init
+status
+!copy mix_v1.wav mix.wav
+!copy bass.wav bass.wav
+status
+add mix.wav
+status
+commit -m "v1"
+add bass.wav
+commit -m "add bass"
+status
+log
+log --oneline
+!copy mix_v2.wav mix.wav
+status
+commit -a -m "v2 fade"
+log -n 1
+show
+show --stat HEAD
+diff --stat HEAD~1 HEAD
+diff HEAD~1 HEAD
+branch
+branch loud
+branch
+switch -c alt
+!copy mix_v3.wav mix.wav
+commit -am "v3 sat"
+switch main
+merge alt
+log --oneline
+tag v1 HEAD~2
+tag
+tag -a v2 -m "release"
+tag -n
+show v2
+reflog
+rm bass.wav
+status
+commit -m "rm"
+mv mix.wav final.wav
+status
+commit -m "rename"
+restore -s v1 mix.wav
+status
+checkout v1
+status
+switch main
+switch nosuch
+commit -m nothing
+foo
+log nosuchrev

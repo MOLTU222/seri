@@ -1,23 +1,26 @@
 //! Commits, local references and human-readable history.
+mod date;
+mod export;
+mod log;
 mod tags;
 use super::*;
 
 fn identity(dir: &Path, author: Option<String>) -> Result<Value> {
-    let default = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .unwrap_or_else(|_| "unknown".into());
-    let mut name = config(dir, "user.name", &default)?;
+    let mut name = config(dir, "user.name", "")?;
     let mut email = config(dir, "user.email", "")?;
     if let Some(a) = author {
         let (n, e) = a.rsplit_once('<').context("expected Name <email>")?;
         name = n.trim().to_owned();
+        ensure!(!name.is_empty(), "expected Name <email>");
         email = e
             .strip_suffix('>')
             .context("expected Name <email>")?
             .to_owned();
     }
-    Ok(json!({"name":name,"email":email,"time":now(),"tz":"+0000"}))
+    let time = now();
+    Ok(json!({"name":name,"email":email,"time":time,"tz":local_offset(time)?}))
 }
+
 pub(super) fn commit(dir: &Path, mut args: Vec<String>) -> Result<()> {
     let all = flag(&mut args, &["-a", "--all"]);
     let empty = flag(&mut args, &["--allow-empty"]);
@@ -48,20 +51,30 @@ pub(super) fn commit(dir: &Path, mut args: Vec<String>) -> Result<()> {
     let message = message
         .filter(|s| !s.trim().is_empty())
         .context("commit message required (-m)")?;
-    let committer = identity(dir, None)?;
-    let author = if author.is_none() {
-        committer.clone()
+    let mut committer = identity(dir, None)?;
+    let author = if let Some(explicit) = author {
+        let specified = identity(dir, Some(explicit))?;
+        if string(&committer["name"])?.trim().is_empty() {
+            committer = specified.clone();
+        }
+        specified
     } else {
-        identity(dir, author)?
+        committer.clone()
     };
+    ensure!(
+        !string(&committer["name"])?.trim().is_empty(),
+        "Author identity unknown\n\nPlease tell me who you are.\n\nRun\n\n  seri config --global user.name \"Your Name\"\n  seri config --global user.email \"you@example.com\"\n\nOmit --global to set the identity only in this repository."
+    );
     if all {
         stage(dir, vec![], true)?
     }
     let idx = index(dir)?;
-    ensure!(empty || merging || idx != head(dir)?, "nothing to commit");
+    let previous = head(dir)?;
+    ensure!(empty || merging || idx != previous, "nothing to commit");
     let tree = write_tree(dir, &idx)?;
     let mut value = json!({"tree":tree,"parents":parents,"author":author,"committer":committer,"message":message,"software":software});
     sign::attach(dir, &mut value, "commit.gpgSign", signing)?;
+    super::check_bases(dir, &idx, &parents)?;
     let key = object::put(dir, "commit", &serde_json::to_vec(&value)?)?;
     let title = message.lines().next().unwrap_or("");
     advance(dir, &key, &format!("commit: {title}"))?;
@@ -73,126 +86,128 @@ pub(super) fn commit(dir: &Path, mut args: Vec<String>) -> Result<()> {
             }
         }
     }
-    println!(
-        "[{} {}] {title}",
-        branch(dir)?.as_deref().unwrap_or("HEAD"),
+    outln!(
+        "[{}{} {}] {title}",
+        branch(dir)?.as_deref().unwrap_or("detached HEAD"),
+        if parents.is_empty() {
+            " (root-commit)"
+        } else {
+            ""
+        },
         &key[..10]
     );
+    summary(&previous, &idx)
+}
+
+fn summary(before: &Index, after: &Index) -> Result<()> {
+    let moved = renames(before, after);
+    let destinations: HashSet<_> = moved.values().collect();
+    let mode = |e: &Entry| if e.exec { "100755" } else { "100644" };
+    let mut changed = 0;
+    let mut lines = Vec::new();
+    for (name, old) in before {
+        match after.get(name) {
+            Some(new) if old == new => continue,
+            Some(new) if new.exec != old.exec => {
+                lines.push(format!(
+                    " mode change {} => {} {name}",
+                    mode(old),
+                    mode(new)
+                ));
+            }
+            Some(_) => (),
+            None => {
+                if let Some(to) = moved.get(name) {
+                    lines.push(format!(" rename {name} => {to} (100%)"));
+                } else {
+                    lines.push(format!(" delete mode {} {name}", mode(old)));
+                }
+            }
+        }
+        changed += 1;
+    }
+    for (name, entry) in after {
+        if !before.contains_key(name) && !destinations.contains(name) {
+            lines.push(format!(" create mode {} {name}", mode(entry)));
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        let noun = if changed == 1 { "file" } else { "files" };
+        outln!(" {changed} {noun} changed");
+        for line in lines {
+            outln!("{line}");
+        }
+    }
     Ok(())
 }
 
-pub fn checkout(dir: &Path, target: &str, force: bool) -> Result<()> {
-    let id = resolve(dir, target)?;
-    let old = tip(dir)?;
-    let idx = index(dir)?;
-    ensure!(
-        !dir.join("MERGE_HEAD").exists(),
-        "finish the merge or use merge --abort"
-    );
-    if !force {
-        require_clean(dir, &idx)?
+fn list_branches(
+    dir: &Path,
+    patterns: &[String],
+    all: bool,
+    remote_only: bool,
+    verbose: bool,
+) -> Result<()> {
+    let current = branch(dir)?;
+    let mut rows = Vec::new();
+    if !remote_only || all {
+        if current.is_none() && patterns.is_empty() {
+            let id = tip(dir)?.context("missing HEAD")?;
+            rows.push((true, format!("(HEAD detached at {})", &id[..10]), id));
+        }
+        for name in ref_files(&dir.join("refs/heads"))? {
+            if tags::matches_any(&name, patterns) {
+                let id = read_ref(dir, &format!("refs/heads/{name}"))?.context("missing branch")?;
+                rows.push((current.as_ref() == Some(&name), name, id));
+            }
+        }
     }
-    let mut new = snapshot(dir, Some(&id))?;
-    let name = format!("refs/heads/{target}");
-    let head = if valid_ref(&name) && read_ref(dir, &name)?.is_some() {
-        format!("ref: {name}")
-    } else {
-        id.clone()
-    };
-    replace(dir, &idx, &mut new, force)?;
-    atomic(&dir.join("HEAD"), format!("{head}\n").as_bytes())?;
-    log_ref(
-        dir,
-        "HEAD",
-        old.as_deref(),
-        Some(&id),
-        &format!("checkout: {target}"),
-    )?;
-    println!("Switched to {target}");
+    if remote_only || all {
+        for name in ref_files(&dir.join("refs/remotes"))? {
+            if tags::matches_any(&name, patterns) {
+                let id = read_ref(dir, &format!("refs/remotes/{name}"))?
+                    .context("missing remote branch")?;
+                let label = if all { format!("remotes/{name}") } else { name };
+                rows.push((false, label, id));
+            }
+        }
+    }
+    let width = rows
+        .iter()
+        .map(|(_, name, _)| name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for (active, name, id) in rows {
+        let mark = if active { "* " } else { "  " };
+        if verbose {
+            let c = json_object(dir, &id, "commit")?;
+            let subject = string(&c["message"])?.lines().next().unwrap_or_default();
+            outln!("{mark}{name:width$} {} {subject}", &id[..10]);
+        } else {
+            outln!("{mark}{name}");
+        }
+    }
     Ok(())
 }
-pub(super) fn switch(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
-    if cmd == "checkout"
-        && args
-            .iter()
-            .any(|p| p == "--ours" || p == "--theirs" || p.starts_with("--theirs="))
-    {
-        return merge::choose(dir, &args);
-    }
-    let force = flag(&mut args, &["--force", "-f"]);
-    if let Some(name) = opt(&mut args, &["-b", "-c", "--create"])? {
-        ensure!(args.len() <= 1, "expected at most one starting point");
-        let reference = format!("refs/heads/{name}");
-        ensure!(
-            valid_ref(&reference) && read_ref(dir, &reference)?.is_none(),
-            "invalid or existing branch"
-        );
-        let start = args.first().map_or("HEAD", String::as_str);
-        let id = resolve(dir, start)?;
-        if !force {
-            require_clean(dir, &index(dir)?)?
-        }
-        write_ref(dir, &reference, Some(&id), "branch: created")?;
-        return checkout(dir, &name, force);
-    }
-    if cmd == "checkout"
-        && let Some(split) = args.iter().position(|s| s == "--")
-    {
-        ensure!(split <= 1, "usage: seri checkout [REV] -- paths");
-        let mut paths = args[split + 1..].to_vec();
-        if split == 1 {
-            paths.extend([
-                "--source".to_owned(),
-                args[0].clone(),
-                "--staged".into(),
-                "--worktree".into(),
-            ])
-        }
-        return restore(dir, paths);
-    }
-    if cmd == "checkout" && args.len() >= 2 {
-        let rev = args.remove(0);
-        args.extend([
-            "--source".to_owned(),
-            rev,
-            "--staged".into(),
-            "--worktree".into(),
-        ]);
-        return restore(dir, args);
-    }
-    ensure!(args.len() == 1, "specify a branch or revision");
-    if cmd == "checkout" && lookup(dir, &args[0]).is_err() {
-        return restore(dir, args);
-    }
-    checkout(dir, &args[0], force)
-}
+
 fn branches(dir: &Path, mut args: Vec<String>) -> Result<()> {
     let force_delete = flag(&mut args, &["-D"]);
     let force = flag(&mut args, &["-f", "--force"]) || force_delete;
     let delete = flag(&mut args, &["-d", "--delete"]) || force_delete;
-    let list = flag(&mut args, &["--list", "-l"]);
-    ensure!(
-        !(list && (delete || force)),
-        "cannot modify branches while listing"
-    );
-    ensure!(
-        !args.is_empty() || !(delete || force),
-        "branch name required"
-    );
+    let verbose = flag(&mut args, &["-v", "--verbose"]);
+    let all = flag(&mut args, &["-a", "--all"]);
+    let remote_only = flag(&mut args, &["-r", "--remotes"]);
+    let list = flag(&mut args, &["--list", "-l"]) || verbose || all || remote_only;
+    if let Some(pos) = args.iter().position(|s| s == "--") {
+        args.remove(pos);
+    }
     if list || args.is_empty() {
-        let current = branch(dir)?;
-        for name in ref_files(&dir.join("refs/heads"))? {
-            if !tags::matches_any(&name, &args) {
-                continue;
-            }
-            let mark = if current.as_ref() == Some(&name) {
-                "* "
-            } else {
-                ""
-            };
-            println!("{mark}{name}");
-        }
-        return Ok(());
+        ensure!(
+            !delete && !force,
+            "usage: seri branch [-d | -D | -f] <name>"
+        );
+        return list_branches(dir, &args, all, remote_only, verbose);
     }
     let name = &args[0];
     let reference = format!("refs/heads/{name}");
@@ -207,7 +222,9 @@ fn branches(dir: &Path, mut args: Vec<String>) -> Result<()> {
             force || is_ancestor(dir, &id, &resolve(dir, "HEAD")?)?,
             "branch is not merged"
         );
-        return write_ref(dir, &reference, None, "branch: deleted");
+        write_ref(dir, &reference, None, "branch: deleted")?;
+        outln!("Deleted branch {name} (was {}).", &id[..10]);
+        return Ok(());
     }
     ensure!(
         args.len() <= 2 && (old.is_none() || force),
@@ -217,117 +234,12 @@ fn branches(dir: &Path, mut args: Vec<String>) -> Result<()> {
     let id = resolve(dir, args.get(1).map_or("HEAD", String::as_str))?;
     write_ref(dir, &reference, Some(&id), "created")
 }
-fn diff(dir: &Path, a: &Index, b: &Index, stat: bool) -> Result<()> {
-    for name in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
-        let (old, new) = (a.get(name), b.get(name));
-        if old == new {
-            continue;
-        }
-        let code = if old.is_none() {
-            "A"
-        } else if new.is_none() {
-            "D"
-        } else {
-            "M"
-        };
-        println!("{code}\t{name}");
-        if !stat
-            && let (Some(x), Some(y)) = (old, new)
-            && x.kind == "audio"
-            && y.kind == "audio"
-        {
-            let detail = audio::describe(
-                dir,
-                &json_object(dir, &x.id, "audio")?,
-                &json_object(dir, &y.id, "audio")?,
-            )?;
-            println!("  {detail}");
-        }
-    }
-    Ok(())
-}
-fn log(dir: &Path, show: bool, mut args: Vec<String>) -> Result<()> {
-    let oneline = flag(&mut args, &["--oneline"]);
-    let stat = flag(&mut args, &["--stat"]);
-    let count = opt(&mut args, &["-n", "--max-count"])?
-        .map(|s| s.parse::<usize>())
-        .transpose()?
-        .unwrap_or(usize::MAX);
-    ensure!(args.len() <= 1, "expected at most one revision");
-    let id = resolve(dir, args.first().map_or("HEAD", String::as_str))?;
-    let keys = if show { vec![id] } else { walk(dir, &id)? };
-    for key in keys.into_iter().take(count) {
-        let c = json_object(dir, &key, "commit")?;
-        let msg = string(&c["message"])?;
-        if oneline {
-            println!("{} {}", &key[..10], msg.lines().next().unwrap_or(""))
-        }
-        let snap = if !oneline || show || stat {
-            snapshot(dir, Some(&key))?
-        } else {
-            Index::new()
-        };
-        if !oneline {
-            let author = &c["author"];
-            println!(
-                "commit {key}\nAuthor: {} <{}>\nDate: {} {}\nSoftware: {}",
-                string(&author["name"])?,
-                string(&author["email"])?,
-                author["time"],
-                string(&author["tz"])?,
-                string(&c["software"])?
-            );
-            for (name, e) in &snap {
-                if e.kind == "audio" {
-                    let a = json_object(dir, &e.id, "audio")?;
-                    let secs = a["frames"].as_u64().context("frames")? as f64
-                        / a["format"]["rate"].as_u64().context("rate")? as f64;
-                    println!("  {name}  {secs:.3}s")
-                }
-            }
-            println!("\n    {}\n", msg.replace('\n', "\n    "));
-        }
-        if show || stat {
-            diff(dir, &snapshot(dir, c["parents"][0].as_str())?, &snap, stat)?
-        }
-    }
-    Ok(())
-}
-pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
+
+pub(super) fn run(dir: &Path, cmd: &str, args: Vec<String>) -> Result<()> {
     match cmd {
         "branch" => branches(dir, args),
         "tag" => tags::run(dir, args),
-        "reflog" => {
-            let name = args
-                .first()
-                .filter(|s| *s != "HEAD")
-                .map_or_else(|| "HEAD".to_owned(), |s| format!("refs/heads/{s}"));
-            let path = ref_path(&dir.join("logs"), &name)?;
-            if path.exists() {
-                for line in fs::read_to_string(path)?.lines().rev() {
-                    println!("{line}")
-                }
-            }
-            Ok(())
-        }
-        "log" | "show" => log(dir, cmd == "show", args),
-        "diff" => {
-            let stat = flag(&mut args, &["--stat"]);
-            flag(&mut args, &["--cached", "--staged"]);
-            ensure!(args.len() <= 2, "usage: seri diff [--stat] REV REV");
-            let get = |s: &String| snapshot(dir, Some(&resolve(dir, s)?));
-            let a = if let Some(s) = args.first() {
-                get(s)?
-            } else {
-                head(dir)?
-            };
-            let b = if let Some(s) = args.get(1) {
-                get(s)?
-            } else {
-                index(dir)?
-            };
-            diff(dir, &a, &b, stat)
-        }
+        "log" | "show" => log::run(dir, cmd == "show", args),
         _ => bail!("unknown command"),
     }
 }

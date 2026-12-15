@@ -1,14 +1,20 @@
 //! Repository discovery, config, refs and revision syntax.
+mod clock;
+mod diff;
+use clock::local_offset;
+mod bases;
+use bases::check_bases;
+use diff::diff;
 mod history;
 mod maintenance;
 mod merge;
 mod sign;
+mod switch;
 mod worktree;
 
 use crate::object::{arr, atomic, parse, string, valid_id};
 use crate::{audio, codec, object, remote};
 use anyhow::{Context, Result, bail, ensure};
-pub use history::checkout;
 pub use merge::merge;
 use serde_json::{Value, json};
 use std::{
@@ -18,6 +24,7 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+pub use switch::checkout;
 use worktree::*;
 
 const ZERO: &str = "0000000000000000000000000000000000000000000000000000000000000000";
@@ -29,11 +36,21 @@ fn now() -> i64 {
 }
 fn flag(args: &mut Vec<String>, names: &[&str]) -> bool {
     let n = args.len();
-    args.retain(|s| !names.contains(&s.as_str()));
+    let mut options = true;
+    args.retain(|s| {
+        let remove = options && names.contains(&s.as_str());
+        if s == "--" {
+            options = false;
+        }
+        !remove
+    });
     n != args.len()
 }
 fn opt(args: &mut Vec<String>, names: &[&str]) -> Result<Option<String>> {
     for (i, s) in args.iter().enumerate() {
+        if s == "--" {
+            break;
+        }
         if names.contains(&s.as_str()) {
             ensure!(args.len() > i + 1, "{s} needs a value");
             args.remove(i);
@@ -127,10 +144,6 @@ pub fn init(root: &Path, bare: bool) -> Result<PathBuf> {
     let config = format!("{config}[extensions]\n\tobjectformat = sha256\n");
     atomic(&dir.join("config"), config.as_bytes())?;
     atomic(&dir.join("HEAD"), b"ref: refs/heads/main\n")?;
-    let ignore = root.join(".seriignore");
-    if !bare && !ignore.try_exists()? {
-        atomic(&ignore,b"# Audio editor caches and temporary files\n*.pk\n*.reapeaks\n*.peak\n*.asd\n*.tmp\n.DS_Store\nThumbs.db\n")?
-    }
     Ok(dir)
 }
 
@@ -148,36 +161,78 @@ fn config_key(key: &str) -> Result<(&str, &str)> {
     Ok((section, name))
 }
 
-pub(crate) fn config(dir: &Path, key: &str, default: &str) -> Result<String> {
-    let mut section = "";
-    let mut result = default.to_string();
+fn global_config() -> Result<PathBuf> {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .context("home directory not found")?;
+    ensure!(home.is_absolute(), "home directory must be absolute");
+    Ok(home.join(".sericonfig"))
+}
+
+fn read_config(file: &Path, key: &str) -> Result<Option<String>> {
     let (sect, k) = config_key(key)?;
-    let text = fs::read_to_string(dir.join("config"))?;
+    let mut section = "";
+    let mut result = None;
+    let text = match fs::read_to_string(file) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
     for line in text.lines().map(str::trim) {
         if let Some(s) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            section = s.trim()
+            section = s.trim();
         } else if section.eq_ignore_ascii_case(sect)
             && let Some((name, val)) = line.split_once('=')
             && name.trim().eq_ignore_ascii_case(k)
         {
-            result = val.trim().to_owned()
+            result = Some(val.trim().to_owned());
         }
     }
     Ok(result)
 }
-fn configure(dir: &Path, args: &[String]) -> Result<()> {
+
+fn setting(dir: &Path, key: &str) -> Result<Option<String>> {
+    let local = read_config(&dir.join("config"), key)?;
+    if local.is_some()
+        || matches!(
+            key.to_ascii_lowercase().as_str(),
+            "core.bare" | "core.format"
+        )
+        || key.to_ascii_lowercase().starts_with("extensions.")
+    {
+        return Ok(local);
+    }
+    read_config(&global_config()?, key)
+}
+
+pub(crate) fn config(dir: &Path, key: &str, default: &str) -> Result<String> {
+    Ok(setting(dir, key)?.unwrap_or_else(|| default.to_owned()))
+}
+
+fn configure(dir: Option<&Path>, args: &[String]) -> Result<()> {
     ensure!(
         (1..=2).contains(&args.len()),
-        "usage: seri config section.key [value]"
+        "usage: seri config [--global] section.key [value]"
     );
     let key = &args[0];
+    let file = match dir {
+        Some(root) => root.join("config"),
+        None => global_config()?,
+    };
     let Some(value) = args.get(1) else {
-        println!("{}", config(dir, key, "")?);
+        let result = match dir {
+            Some(root) => setting(root, key)?,
+            None => read_config(&file, key)?,
+        };
+        outln!("{}", result.context("setting not found")?);
         return Ok(());
     };
     let (sect, k) = config_key(key)?;
     ensure!(!value.contains(['\n', '\r']), "invalid setting");
     if sect.eq_ignore_ascii_case("extensions") {
+        ensure!(dir.is_some(), "extensions are repository-specific");
         check_extension(k, value)?;
     }
     ensure!(
@@ -187,11 +242,16 @@ fn configure(dir: &Path, args: &[String]) -> Result<()> {
         ),
         "cannot change repository layout"
     );
-    let file = dir.join("config");
+    ensure!(!file.is_symlink(), "symlinked configuration");
     let mut lines = vec![];
     let mut inside = false;
     let mut found = false;
-    for line in fs::read_to_string(&file)?.lines() {
+    let existing = if file.try_exists()? {
+        fs::read_to_string(&file)?
+    } else {
+        String::new()
+    };
+    for line in existing.lines() {
         let l = line.trim();
         if l.starts_with('[') {
             if inside && !found {
@@ -403,13 +463,14 @@ pub fn log_ref(
 ) -> Result<()> {
     let p = ref_path(&dir.join("logs"), name)?;
     fs::create_dir_all(p.parent().context("log path")?)?;
+    let timestamp = now();
+    let offset = local_offset(timestamp)?;
     let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
     writeln!(
         f,
-        "{} {} {} +0000\t{}",
+        "{} {} {timestamp} {offset}\t{}",
         old.unwrap_or(ZERO),
         new.unwrap_or(ZERO),
-        now(),
         msg.replace(['\n', '\r', '\t'], " ")
     )?;
     f.sync_all()?;
@@ -531,13 +592,44 @@ pub fn resolve(dir: &Path, name: &str) -> Result<String> {
     Ok(key)
 }
 
+fn reflog(dir: &Path, args: &[String]) -> Result<()> {
+    ensure!(args.len() <= 1, "usage: seri reflog [HEAD|branch]");
+    let name = args.first().map_or("HEAD", String::as_str);
+    let reference = if name == "HEAD" || name.starts_with("refs/") {
+        name.to_owned()
+    } else {
+        format!("refs/heads/{name}")
+    };
+    let path = ref_path(&dir.join("logs"), &reference)?;
+    let data = fs::read_to_string(path).context("unknown reflog")?;
+    for (i, line) in data.lines().rev().enumerate() {
+        let (record, msg) = line.split_once('\t').context("invalid reflog")?;
+        let id = record
+            .split_whitespace()
+            .nth(1)
+            .filter(|s| valid_id(s))
+            .context("invalid reflog ID")?;
+        outln!("{} {name}@{{{i}}}: {msg}", &id[..10]);
+    }
+    Ok(())
+}
+
 pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
     let cwd = std::env::current_dir()?;
+    if cmd == "config" {
+        let global = flag(&mut args, &["--global"]);
+        if let Some(split) = args.iter().position(|arg| arg == "--") {
+            args.remove(split);
+        }
+        if global {
+            return configure(None, &args);
+        }
+    }
     if cmd == "init" {
         let bare = flag(&mut args, &["--bare"]);
         ensure!(args.len() <= 1, "usage: seri init [--bare] [path]");
         let root = args.first().map_or(cwd.clone(), |s| cwd.join(s));
-        println!(
+        outln!(
             "Initialized seri repository in {}",
             init(&root, bare)?.display()
         );
@@ -549,10 +641,12 @@ pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
     let dir = discover(&cwd)?;
     match cmd {
         "remote" | "fetch" | "push" | "pull" => remote::run(&dir, cmd, &args),
-        "config" => configure(&dir, &args),
+        "config" => configure(Some(&dir), &args),
         "verify-commit" | "verify-tag" => sign::verify(&dir, cmd, args),
         "gc" | "fsck" | "count-objects" => maintenance::run(&dir, cmd, &args),
-        "branch" | "tag" | "reflog" | "log" | "show" | "diff" => history::run(&dir, cmd, args),
+        "reflog" => reflog(&dir, &args),
+        "diff" => diff::run(&dir, args),
+        "branch" | "tag" | "log" | "show" => history::run(&dir, cmd, args),
         _ => {
             ensure!(
                 !config(&dir, "core.bare", "false")?.eq_ignore_ascii_case("true"),
@@ -560,7 +654,7 @@ pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
             );
             match cmd {
                 "commit" => history::commit(&dir, args),
-                "switch" | "checkout" => history::switch(&dir, cmd, args),
+                "switch" | "checkout" => switch::switch(&dir, cmd, args),
                 "merge" => merge(&dir, &args),
                 "status" | "add" | "rm" | "mv" | "restore" => worktree::run(&dir, cmd, args),
                 _ => bail!("unknown command {cmd}"),

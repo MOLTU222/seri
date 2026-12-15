@@ -197,9 +197,7 @@ impl<'a> Audio<'a> {
                 audio.parts.is_none()
                     && value["format"].get("prefix").is_none()
                     && value["format"].get("payload").is_none()
-                    // B.8 also ships a FLAC descriptor with boolean false.
-                    // Interpret it without changing the bytes hashed for ID.
-                    && (audio.file.exact == "samples" || audio.file.exact == Value::Bool(false))
+                    && audio.file.exact == "samples"
                     && (audio.frames as u64) < 1 << 36,
                 "invalid FLAC metadata"
             );
@@ -626,33 +624,90 @@ pub fn describe(dir: &Path, old: &Value, new: &Value) -> Result<String> {
     };
     if !before.format.same_samples(after.format) {
         return Ok(format!(
-            "形式変更 {} → {}",
+            "format changed {} -> {}",
             details(&before),
             details(&after)
         ));
     }
     let rate = before.format.rate;
     if before.blocks == after.blocks && before.offsets == after.offsets {
-        return Ok("サンプル変更なし".to_owned());
+        return Ok("no sample changes".to_owned());
     }
     let left = before.planar(dir)?;
     let right = after.planar(dir)?;
-    let common = before.frames.min(after.frames);
-    let same = |i: usize, j: usize| left.iter().zip(&right).all(|(a, b)| a[i] == b[j]);
+    Ok(sample_spans(
+        &left,
+        &right,
+        before.frames,
+        after.frames,
+        rate,
+    ))
+}
+
+/// Compare directly with working samples, without writing objects or the index.
+pub(crate) fn describe_work(dir: &Path, old: &Value, bytes: &[u8]) -> Result<Option<String>> {
+    let before = Audio::parse(old)?;
+    let right = if let Some(fmt) = container(bytes) {
+        if !before.format.same_samples(fmt) {
+            return Ok(Some("format changed".into()));
+        }
+        let start = fmt.prefix.context("missing audio prefix")?;
+        let length = fmt.payload.context("missing audio payload")?;
+        let input = Input::Interleaved(&bytes[start..start + length]);
+        let mut channels = Vec::new();
+        for ch in 0..fmt.channels {
+            let data = input.block(fmt, ch, 0, input.frames(fmt))?;
+            channels.push(object::samples(&data).collect::<Vec<_>>());
+        }
+        channels
+    } else if bytes.starts_with(b"fLaC") {
+        let Ok((rate, bits, channels)) = flac::decode_audio(bytes) else {
+            return Ok(None);
+        };
+        if before.format.rate != rate
+            || before.format.bits != bits
+            || before.format.channels != channels.len()
+            || before.format.sample != Sample::I
+        {
+            return Ok(Some("format changed".into()));
+        }
+        channels
+    } else {
+        return Ok(None);
+    };
+    let frames = right.first().context("empty audio channels")?.len();
+    Ok(Some(sample_spans(
+        &before.planar(dir)?,
+        &right,
+        before.frames,
+        frames,
+        before.format.rate,
+    )))
+}
+
+fn sample_spans(
+    left: &[Vec<i32>],
+    right: &[Vec<i32>],
+    old_len: usize,
+    new_len: usize,
+    rate: u32,
+) -> String {
+    let common = old_len.min(new_len);
+    let same = |i: usize, j: usize| left.iter().zip(right).all(|(a, b)| a[i] == b[j]);
     let start = (0..common).take_while(|&i| same(i, i)).count();
     let tail = (0..common - start)
-        .take_while(|&i| same(before.frames - 1 - i, after.frames - 1 - i))
+        .take_while(|&i| same(old_len - 1 - i, new_len - 1 - i))
         .count();
-    let end_old = before.frames - tail;
-    let end_new = after.frames - tail;
-    let span = |end| format!("{}–{}", time(start, rate), time(end, rate));
-    Ok(match (end_old == start, end_new == start) {
-        (true, true) => "サンプル変更なし".to_owned(),
-        (true, false) => format!("追加 {}", span(end_new)),
-        (false, true) => format!("削除 {}", span(end_old)),
-        (false, false) if end_old == end_new => format!("変更 {}", span(end_new)),
-        _ => format!("変更 {} → {}", span(end_old), span(end_new)),
-    })
+    let end_old = old_len - tail;
+    let end_new = new_len - tail;
+    let span = |end| format!("{}-{}", time(start, rate), time(end, rate));
+    match (end_old == start, end_new == start) {
+        (true, true) => "no sample changes".to_owned(),
+        (true, false) => format!("added {}", span(end_new)),
+        (false, true) => format!("removed {}", span(end_old)),
+        (false, false) if end_old == end_new => format!("changed {}", span(end_new)),
+        _ => format!("changed {} -> {}", span(end_old), span(end_new)),
+    }
 }
 
 #[cfg(test)]
@@ -713,7 +768,10 @@ mod tests {
         );
         assert_eq!(restore(dir, &audio)?, original);
         let shorter = save(dir, &wav(1, 8, &[0, 127, 129, 255]))?;
-        assert_eq!(describe(dir, &audio, &shorter)?, "削除 0:00.250–0:00.375");
+        assert_eq!(
+            describe(dir, &audio, &shorter)?,
+            "removed 0:00.250-0:00.375"
+        );
         let empty = save(dir, &wav(1, 8, &[]))?;
         assert_eq!(empty["lens"], json!([]));
         assert_eq!(restore(dir, &empty)?, wav(1, 8, &[]));
@@ -739,11 +797,11 @@ mod tests {
         variable["lens"] = json!([1, 3, 1]);
         assert_eq!(Audio::parse(&variable)?.offsets, [0, 1, 4, 5]);
         assert_eq!(restore(dir, &variable)?, original);
-        assert_eq!(describe(dir, &fixed, &variable)?, "サンプル変更なし");
+        assert_eq!(describe(dir, &fixed, &variable)?, "no sample changes");
         let changed = save(dir, &wav(1, 8, &[0, 127, 128, 130, 255]))?;
         assert_eq!(
             describe(dir, &variable, &changed)?,
-            "変更 0:00.375–0:00.500"
+            "changed 0:00.375-0:00.500"
         );
         // The shape is valid but the first PCM is only one frame long.
         variable["lens"] = json!([2, 2, 1]);
@@ -815,7 +873,7 @@ mod tests {
             assert_eq!(audio["file"]["exact"], "samples");
             let mut alternate = audio.clone();
             alternate["file"]["exact"] = json!(false);
-            assert_eq!(restore(dir, &alternate)?, restore(dir, &audio)?);
+            assert!(restore(dir, &alternate).is_err());
             for invalid in [
                 json!(true),
                 json!(0),

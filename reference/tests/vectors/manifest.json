@@ -182,7 +182,7 @@
    "note": "commit with an SSH signature (sig)"
   },
   {
-   "id": "5e89904867ce3ca7d356ea950fa46bd012560bba7c1ba7a3fa5ba6fc688c1cc6",
+   "id": "e9fee656d0ba8ee00ea25f2620253be0d4dd5d4f239f930ce7a75ee1ffbc6ca9",
    "type": "audio",
    "enc": "raw",
    "models": [],
@@ -314,6 +314,15 @@
     "ADD"
    ],
    "note": "hand-made: model 7 with odd and even terms, negative coefficients and feedback"
+  },
+  {
+   "id": "64bea6b872c2771b20e3074cfc8d7d63b7c284586f4ecf30c2f1d6d1005f5176",
+   "type": "pcm",
+   "enc": "delta",
+   "models": [
+    7
+   ],
+   "note": "hand-made: model 7 at the 24-bit edge (x = -2^23, coefficients of exactly 2^30)"
   }
  ],
  "bad": [
@@ -403,13 +412,28 @@
    "level": "object"
   },
   {
-   "id": "ef37affe0472c70469b631195a93f6bbe9d9964615303f7aab1b662d900b22f8",
+   "id": "693b188c58cb2c653684ed6f3419771db472029d53174b68b9c3360ac7f48b36",
    "why": "audio lens do not add up to frames",
    "level": "object"
   },
   {
    "id": "7551705aff3faa77b3cb31152e1fd59507329ba9908ffe2e968f99c1f5594d41",
    "why": "commit sig without a value",
+   "level": "object"
+  },
+  {
+   "id": "1175760f3adc379bfabb589859442c0b2a80258d1104795f50bcfc736eaa4e06",
+   "why": "audio lens holding true instead of an integer",
+   "level": "object"
+  },
+  {
+   "id": "5e89904867ce3ca7d356ea950fa46bd012560bba7c1ba7a3fa5ba6fc688c1cc6",
+   "why": "audio file.exact that is not bytes or samples",
+   "level": "object"
+  },
+  {
+   "id": "7707187286e6610c2446b2ac46dcabab5dc71111661af5c1abaf55a75bcbd2de",
+   "why": "commit sig that is null",
    "level": "object"
   },
   {

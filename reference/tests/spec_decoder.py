@@ -141,8 +141,11 @@ def read(i, depth=0):
         if t == 'audio':                               # B.6: block lengths
             lens = obj.get('lens')
             if (not isinstance(lens, list) or len(lens) != len(obj.get('blocks', [])) or
-                    not all(isinstance(v, int) and v >= 1 for v in lens) or sum(lens) != obj.get('frames')):
+                    not all(type(v) is int and v >= 1 for v in lens) or sum(lens) != obj.get('frames')):
                 raise Refused('audio lens')
+            fl = obj.get('file')
+            if not isinstance(fl, dict) or fl.get('exact') not in ('bytes', 'samples'):
+                raise Refused('audio file.exact')
         if t in ('commit', 'tag') and 'sig' in obj:    # B.6: optional signature {format, value}
             sg = obj['sig']
             if not isinstance(sg, dict) or set(sg) != {'format', 'value'} or not all(isinstance(v, str) for v in sg.values()) \
@@ -330,7 +333,7 @@ def diff(R, blob, hist):
         elif m == 7:                                   # B.5 model 7: ARX + memory polynomial
             ma, ar, mp = op['ma'], op['ar'], op['mp']
             if not (len(ma) == 33 and len(ar) == 16 and len(mp) == 56 and
-                    all(isinstance(c, int) and abs(c) <= 1 << 30 for c in ma + ar + mp)):
+                    all(type(c) is int and abs(c) <= 1 << 30 for c in ma + ar + mp)):
                 raise Refused('model 7 fields')
 
             def terms(x):                              # odd p=2..5 then even p=2..5

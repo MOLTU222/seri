@@ -157,7 +157,7 @@ fn gc(dir: &Path, now: bool) -> Result<()> {
             pruned += 1;
         }
     }
-    println!("Kept {} objects, pruned {pruned}", live.len());
+    outln!("Kept {} objects, pruned {pruned}", live.len());
     Ok(())
 }
 
@@ -175,7 +175,7 @@ pub(super) fn run(dir: &Path, cmd: &str, args: &[String]) -> Result<()> {
             let mut pending = roots(dir)?;
             pending.extend(all_ids(dir)?.into_iter().map(|id| (id, String::new())));
             let seen = verify(dir, pending)?;
-            println!("Verified {} objects", seen.len());
+            outln!("Verified {} objects", seen.len());
             Ok(())
         }
         "count-objects" => {
@@ -190,7 +190,7 @@ pub(super) fn run(dir: &Path, cmd: &str, args: &[String]) -> Result<()> {
                     .checked_add(fs::metadata(object::path(dir, id))?.len())
                     .context("repository size overflow")?;
             }
-            println!("{} objects, {total} bytes", ids.len());
+            outln!("{} objects, {total} bytes", ids.len());
             Ok(())
         }
         _ => bail!("unknown maintenance command"),

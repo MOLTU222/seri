@@ -1,0 +1,31 @@
+init
+config user.name Recorder
+config user.email recorder@example.invalid
+!copy mix_v1.wav mix.wav
+add mix.wav
+commit -m "v1"
+!copy mix_v2.wav mix.wav
+commit -a -m "v2"
+checkout HEAD~1
+status
+log --oneline
+switch main
+[.] clone work clone2
+[clone2] log --oneline
+[clone2] remote -v
+[clone2] remote
+[clone2] branch -a
+[clone2] status
+!copy mix_v3.wav ../clone2/mix.wav
+[clone2] commit -a -m "v3 from clone"
+[clone2] push
+[clone2] push
+log --oneline
+[clone2] fetch
+[clone2] pull
+fsck
+gc
+count-objects -v
+count-objects
+tag -l
+branch -v

@@ -254,7 +254,7 @@ mod tests {
     fn advertisement_version_checked_before_refs() -> Result<()> {
         let mut adv = json!({"head":null,"refs":{}});
         Advertisement::from_json(&adv)?;
-        for format in [json!(null), json!("1"), json!(true), json!(2)] {
+        for format in [json!(null), json!("1"), json!(true), json!(1.0), json!(2)] {
             adv["format"] = format;
             assert!(Advertisement::from_json(&adv).is_err());
         }
@@ -265,6 +265,7 @@ mod tests {
         }
         for ext in [
             json!({"OBJECTFORMAT":"sha1"}),
+            json!({"ObjectFormat":"SHA256"}),
             json!({"future":"true"}),
             json!({"objectformat":null}),
             json!(false),

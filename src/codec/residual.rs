@@ -47,8 +47,10 @@ pub(super) fn encode(head: &mut Value, values: &[i32]) -> Result<Vec<u8>> {
         let mut frame = zstd::bulk::compress(&planes, 3)?;
         // EQ residuals often have repeated runs of very small values.
         // Reserve the slower second pass for promising ARX candidates.
-        if matches!(head["ops"][0]["m"].as_i64(), Some(2 | 3)) && frame.len() < values.len() / 2 {
-            let compact = zstd::bulk::compress(&planes, 18)?;
+        let model = head["ops"][0]["m"].as_i64();
+        if matches!(model, Some(2 | 3 | 7)) && frame.len() < values.len() / 2 {
+            let level = if model == Some(7) { 19 } else { 18 };
+            let compact = zstd::bulk::compress(&planes, level)?;
             if compact.len() < frame.len() {
                 frame = compact;
             }

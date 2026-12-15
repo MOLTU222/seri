@@ -82,14 +82,18 @@ impl Entry {
         }
     }
     pub fn matches_path(&self, dir: &Path, path: &Path) -> Result<bool> {
-        let digest = file_hash(path)?;
         if self.kind == "audio" {
             let meta = json_object(dir, &self.id, "audio")?;
             if meta["file"]["exact"] == "samples" {
                 return audio::matches_samples(dir, &meta, path);
             }
+            // A mismatch is sufficient to protect a local edit. When the
+            // digest agrees, also verify the stored recording (B.10.7).
+            let digest = file_hash(path)?;
+            return Ok(meta["file"]["sha256"] == digest
+                && audio::restore_to(dir, &meta, std::io::sink())? == digest);
         }
-        Ok(self.write_to(dir, std::io::sink())? == digest)
+        Ok(self.write_to(dir, std::io::sink())? == file_hash(path)?)
     }
     fn stat(&mut self, p: &Path, sum: String) -> Result<()> {
         let m = p.metadata()?;
@@ -151,6 +155,14 @@ fn check_name(name: &str) -> Result<()> {
 }
 pub(super) fn work_path(dir: &Path, name: &str) -> Result<PathBuf> {
     check_name(name)?;
+    // Keep historical Git metadata readable via show and removable from
+    // the index via rm --cached, without ever writing into a Git repository.
+    ensure!(
+        !name
+            .split('/')
+            .any(|part| part.eq_ignore_ascii_case(".git")),
+        "refusing to access Git metadata in the work tree: {name}"
+    );
     let mut p = root(dir)?.to_owned();
     for part in name.split('/') {
         let mut child = p.join(part);
@@ -369,6 +381,16 @@ pub(super) fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
     }
     Ok((audio, exact))
 }
+// An unedited init example may be replaced by a tracked rules file on
+// the first pull. Any change makes it an ordinary protected local file.
+fn init_rules(name: &str, path: &Path) -> Result<bool> {
+    Ok(name == ".seriignore"
+        && path.is_file()
+        && !path.is_symlink()
+        && path.metadata()?.len() == IGNORE_TEMPLATE.len() as u64
+        && fs::read(path)? == IGNORE_TEMPLATE)
+}
+
 fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
     let mut pending = vec![String::new()];
     let mut paths = BTreeSet::new();
@@ -393,7 +415,10 @@ fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
                 .file_name()
                 .into_string()
                 .map_err(|_| anyhow::anyhow!("invalid filename"))?;
-            if leaf.eq_ignore_ascii_case(".seri") || kind.is_symlink() {
+            if leaf.eq_ignore_ascii_case(".seri")
+                || leaf.eq_ignore_ascii_case(".git")
+                || kind.is_symlink()
+            {
                 continue;
             }
             let name: String = format!("{prefix}{leaf}").nfc().collect();
@@ -410,6 +435,9 @@ fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
                 && !idx.contains_key(&name)
                 && !folded.contains(&name.to_lowercase())
             {
+                if init_rules(&name, &item.path())? {
+                    continue;
+                }
                 paths.insert(name);
             }
         }
@@ -425,10 +453,13 @@ pub(super) fn clean(dir: &Path, name: &str, e: &Entry) -> Result<bool> {
     if cfg!(unix) && executable(&meta) != e.exec {
         return Ok(false);
     }
-    if e.size == meta.len() && e.mtime_ns != 0 && e.mtime_ns == mtime(&meta) {
-        return Ok(true);
+    // Copies and sync tools can preserve the original timestamp even when
+    // every sample changes. A stat match alone must never permit replacement.
+    if !e.matches_path(dir, &p)? {
+        return Ok(false);
     }
-    e.matches_path(dir, &p)
+    let after = p.metadata()?;
+    Ok(meta.len() == after.len() && meta.modified()? == after.modified()?)
 }
 pub(super) fn require_clean(dir: &Path, idx: &Index) -> Result<()> {
     ensure!(head(dir)? == *idx, "staged changes would be overwritten");
@@ -601,7 +632,7 @@ pub(super) fn replace_with(
             continue;
         }
         ensure!(
-            old.contains_key(name) || !p.try_exists()?,
+            old.contains_key(name) || !p.try_exists()? || init_rules(name, &p)?,
             "error: The following untracked working tree files would be overwritten by checkout:\n\t{name}\nPlease move or remove them before you switch branches.\nAborting"
         );
         changes.write(name, e)?;
@@ -613,7 +644,7 @@ pub(super) fn replace_with(
     }
     changes.commit(dir, next)
 }
-pub(super) fn restore(dir: &Path, mut args: Vec<String>) -> Result<()> {
+pub(super) fn restore(dir: &Path, mut args: Vec<String>, overlay: bool) -> Result<()> {
     let source = opt(&mut args, &["--source", "-s"])?;
     let staged = flag(&mut args, &["--staged", "-S"]);
     let work = flag(&mut args, &["--worktree", "-W"]) || !staged;
@@ -630,13 +661,23 @@ pub(super) fn restore(dir: &Path, mut args: Vec<String>) -> Result<()> {
         .iter()
         .map(|p| relative(dir, p))
         .collect::<Result<Vec<_>>>()?;
-    let names: BTreeSet<_> = idx
+    // Path checkout overlays the source on the index and work tree.
+    // Restore also removes tracked paths that disappeared in the source.
+    let names: BTreeSet<_> = snap
         .keys()
-        .chain(snap.keys())
+        .chain(idx.keys().filter(|_| !overlay))
         .filter(|s| selected(s, &paths))
         .cloned()
         .collect();
     ensure!(!names.is_empty(), "no matching paths");
+    for path in &paths {
+        ensure!(
+            names
+                .iter()
+                .any(|s| selected(s, std::slice::from_ref(path))),
+            "path not found: {path}"
+        );
+    }
     let mut changes = Changes::default();
     for name in names {
         if let Some(e) = snap.get(&name).cloned() {
@@ -666,7 +707,7 @@ pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
             status::show(dir, short)
         }
         "add" => stage(dir, args, false),
-        "restore" => restore(dir, args),
+        "restore" => restore(dir, args, false),
         "rm" => {
             let cached = flag(&mut args, &["--cached"]);
             let force = flag(&mut args, &["-f", "--force"]);

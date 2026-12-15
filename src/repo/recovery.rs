@@ -31,12 +31,10 @@ impl Undo {
             return work_path(dir, &self.name);
         }
         match self.name.as_str() {
-            "index" | "HEAD" | "MERGE_HEAD" | "MERGE_MSG" => Ok(dir.join(&self.name)),
-            name if name.starts_with("logs/") => {
-                let logs = dir.join("logs");
-                ensure!(!logs.is_symlink(), "unsafe log directory");
-                ref_path(&logs, &name[5..])
+            "index" | "HEAD" | "MERGE_HEAD" | "MERGE_MSG" | "MERGE_STATE" => {
+                Ok(dir.join(&self.name))
             }
+            name if name.starts_with("logs/") => log_file(dir, &name[5..]),
             name if name.starts_with("objects/") => {
                 let id = name[8..].replace('/', "");
                 ensure!(

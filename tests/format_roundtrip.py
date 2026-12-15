@@ -40,7 +40,7 @@ def formats(tmp):
     init(src, R)
     subprocess.run([sys.executable, str(ROOT/"tests/make_formats.py"), str(src)],
                    check=True, stdout=subprocess.DEVNULL)
-    files = sorted(f for f in src.iterdir() if f.is_file())
+    files = sorted(f for f in src.iterdir() if f.is_file() and f.name != ".seriignore")
     run(src, R, "add", ".")
     entries = index(src)
     for f in files:

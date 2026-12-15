@@ -196,7 +196,7 @@ pub(super) fn switch(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()>
                 "--worktree".into(),
             ])
         }
-        return restore(dir, paths);
+        return restore(dir, paths, true);
     }
     ensure!(!args.is_empty(), "specify a branch or revision");
     if args[0] == "-" {
@@ -207,7 +207,7 @@ pub(super) fn switch(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()>
     if cmd == "checkout" && options.create.is_none() && !options.detach {
         let base = args[0].split(['~', '^']).next().unwrap_or_default();
         if lookup(dir, base).is_err() {
-            return restore(dir, args);
+            return restore(dir, args, true);
         }
         if args.len() >= 2 {
             let rev = args.remove(0);
@@ -217,7 +217,7 @@ pub(super) fn switch(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()>
                 "--staged".into(),
                 "--worktree".into(),
             ]);
-            return restore(dir, args);
+            return restore(dir, args, true);
         }
     }
     ensure!(args.len() == 1, "specify a branch or revision");

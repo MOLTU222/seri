@@ -3,8 +3,11 @@
 ## Reporting a vulnerability
 
 Please **do not** open a public issue for security problems.
-Use GitHub's private vulnerability reporting
-("Security" tab → "Report a vulnerability") on this repository.
+Use [GitHub private vulnerability reporting](https://github.com/MOLTU222/seri/security/advisories/new)
+when available. Open **Security and quality** on the repository and select
+**Report a vulnerability**. If the form is unavailable, ask the maintainer
+to enable private reporting without sharing any details of the problem.
+Never attach private recordings or credentials.
 
 Examples of security problems:
 

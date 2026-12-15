@@ -148,6 +148,24 @@ pub fn init(root: &Path, bare: bool) -> Result<PathBuf> {
     Ok(dir)
 }
 
+// Only the CLI's initial non-bare init creates a user-editable example.
+// An untouched copy stays out of status. Clone uses the remote tree verbatim.
+const IGNORE_TEMPLATE: &[u8] = b"# seri ignores these by default. Add rules below or use ! to include a file.\n*.pk\n*.reapeaks\n*.peak\n*.asd\n*.tmp\n.DS_Store\nThumbs.db\n";
+
+fn init_example(root: &Path) -> Result<()> {
+    let path = root.join(".seriignore");
+    if path.try_exists()? || path.is_symlink() {
+        return Ok(());
+    }
+    let mut tmp = tempfile::Builder::new().suffix(".tmp").tempfile_in(root)?;
+    tmp.write_all(IGNORE_TEMPLATE)?;
+    match tmp.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err.error.into()),
+    }
+}
+
 fn config_key(key: &str) -> Result<(&str, &str)> {
     if key.eq_ignore_ascii_case("gpg.ssh.allowedSignersFile") {
         return Ok(("gpg \"ssh\"", "allowedSignersFile"));
@@ -488,6 +506,60 @@ fn head_name(dir: &Path) -> Result<String> {
 fn tip(dir: &Path) -> Result<Option<String>> {
     read_ref(dir, &head_name(dir)?)
 }
+// A deleted branch's log still protects its history. If "mix" and
+// "mix/v2" have been used successively, a file and directory cannot
+// share the same path. Keep the older log intact and use a reserved
+// leaf (never a valid branch) for the conflicting log only.
+fn log_path(dir: &Path, name: &str) -> Result<PathBuf> {
+    let logs = dir.join("logs");
+    let normal = ref_path(&logs, name)?;
+    let Some(short) = name.strip_prefix("refs/heads/") else {
+        return Ok(normal);
+    };
+    let mut current = logs.join("refs/heads");
+    // Prefer an existing alternate even if GC has since removed the
+    // original blocking log. Never split one branch's history in two.
+    let alternate = log_file(
+        dir,
+        &format!("refs/heads/.log-{}", object::sha256(name.as_bytes())),
+    )?;
+    if alternate.try_exists()? {
+        return Ok(alternate);
+    }
+    for part in short.split('/') {
+        current.push(part);
+        if current == normal {
+            break;
+        }
+        if current.is_file() {
+            return Ok(alternate);
+        }
+    }
+    if normal.is_dir() {
+        Ok(alternate)
+    } else {
+        Ok(normal)
+    }
+}
+
+// The journal contains the actual relative path, not the logical ref.
+fn log_file(dir: &Path, name: &str) -> Result<PathBuf> {
+    let logs = dir.join("logs");
+    ensure!(!logs.is_symlink(), "unsafe log directory");
+    if let Some(hash) = name.strip_prefix("refs/heads/.log-") {
+        ensure!(valid_id(hash), "invalid alternate log name");
+        let path = logs.join(name);
+        ensure!(
+            !logs.join("refs").is_symlink()
+                && !logs.join("refs/heads").is_symlink()
+                && !path.is_symlink(),
+            "symlink in reflog"
+        );
+        return Ok(path);
+    }
+    ref_path(&logs, name)
+}
+
 pub fn log_ref(
     dir: &Path,
     name: &str,
@@ -495,7 +567,7 @@ pub fn log_ref(
     new: Option<&str>,
     msg: &str,
 ) -> Result<()> {
-    let p = ref_path(&dir.join("logs"), name)?;
+    let p = log_path(dir, name)?;
     fs::create_dir_all(p.parent().context("log path")?)?;
     let timestamp = now();
     let offset = local_offset(timestamp)?;
@@ -640,7 +712,7 @@ fn reflog(dir: &Path, args: &[String]) -> Result<()> {
     } else {
         format!("refs/heads/{name}")
     };
-    let path = ref_path(&dir.join("logs"), &reference)?;
+    let path = log_path(dir, &reference)?;
     let data = fs::read_to_string(path).context("unknown reflog")?;
     for (i, line) in data.lines().rev().enumerate() {
         let (record, msg) = line.split_once('\t').context("invalid reflog")?;
@@ -669,10 +741,12 @@ pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
         let bare = flag(&mut args, &["--bare"]);
         ensure!(args.len() <= 1, "usage: seri init [--bare] [path]");
         let root = args.first().map_or(cwd.clone(), |s| cwd.join(s));
-        outln!(
-            "Initialized seri repository in {}",
-            init(&root, bare)?.display()
-        );
+        let fresh = !bare && !root.join(".seri").try_exists()?;
+        let dir = init(&root, bare)?;
+        if fresh {
+            init_example(&root)?;
+        }
+        outln!("Initialized seri repository in {}", dir.display());
         return Ok(());
     }
     if matches!(cmd, "serve" | "clone") {
@@ -705,7 +779,7 @@ pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
         "add" | "commit" | "switch" | "checkout" | "restore" | "merge" | "rm" | "gc" | "fetch"
         | "pull" => recovery::run(&dir, command),
         _ => {
-            let _guard = recovery::enter(&dir, matches!(cmd, "tag" | "branch" | "mv" | "push"))?;
+            let _guard = recovery::enter(&dir, matches!(cmd, "tag" | "mv" | "push"))?;
             command()
         }
     }

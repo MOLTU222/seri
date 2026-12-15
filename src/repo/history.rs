@@ -79,7 +79,7 @@ pub(super) fn commit(dir: &Path, mut args: Vec<String>) -> Result<()> {
     let title = message.lines().next().unwrap_or("");
     advance(dir, &key, &format!("commit: {title}"))?;
     if merging {
-        for name in ["MERGE_HEAD", "MERGE_MSG"] {
+        for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_STATE"] {
             let p = dir.join(name);
             if p.exists() {
                 recovery::metadata(dir, &p)?;
@@ -210,6 +210,10 @@ fn branches(dir: &Path, mut args: Vec<String>) -> Result<()> {
         );
         return list_branches(dir, &args, all, remote_only, verbose);
     }
+    recovery::run(dir, || change_branch(dir, &args, delete, force))
+}
+
+fn change_branch(dir: &Path, args: &[String], delete: bool, force: bool) -> Result<()> {
     let name = &args[0];
     let reference = format!("refs/heads/{name}");
     let old = read_ref(dir, &reference)?;

@@ -113,21 +113,124 @@ pub(super) fn choose(dir: &Path, args: &[String]) -> Result<()> {
     changes.commit(dir, &mut idx)
 }
 
+// Only local bookkeeping. A path absent from this map was never changed by
+// the merge. A path with None was deleted. Conflict entries retain the list
+// of sides that can later be selected by checkout --ours/--theirs.
+type Applied = BTreeMap<String, Option<Entry>>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MergeState {
+    head: String,
+    parents: Vec<String>,
+    applied: Applied,
+}
+
+fn changed_paths(original: &Index, result: &Index) -> Applied {
+    let mut changes = BTreeMap::new();
+    for (name, e) in result {
+        if original.get(name) != Some(e) {
+            changes.insert(name.clone(), Some(e.clone()));
+        }
+    }
+    for name in original.keys() {
+        if !result.contains_key(name) {
+            changes.insert(name.clone(), None);
+        }
+    }
+    changes
+}
+
+fn applied_paths(dir: &Path, current: &str, original: &Index) -> Result<Applied> {
+    let heads: Vec<_> = fs::read_to_string(dir.join("MERGE_HEAD"))?
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    ensure!(
+        !heads.is_empty() && heads.iter().all(|id| valid_id(id)),
+        "invalid MERGE_HEAD"
+    );
+    let state_file = dir.join("MERGE_STATE");
+    ensure!(!state_file.is_symlink(), "invalid merge state");
+    if state_file.try_exists()? {
+        let state: MergeState =
+            serde_json::from_value(object::parse_file(&fs::read(state_file)?)?)?;
+        if state.head == current && state.parents == heads {
+            return Ok(state.applied);
+        }
+    }
+    // Older clients keep only MERGE_HEAD and MERGE_MSG. Reconstruct the
+    // default merge from its parents instead of trusting a later user add.
+    let base = snapshot(dir, Some(&common(dir, current, &heads)?))?;
+    let mut sides = BTreeMap::from([("ours".to_owned(), original.clone())]);
+    for id in heads {
+        sides.insert(id.clone(), snapshot(dir, Some(&id))?);
+    }
+    Ok(changed_paths(original, &combine(dir, &base, &sides)?))
+}
+
 fn abort(dir: &Path) -> Result<()> {
     ensure!(dir.join("MERGE_HEAD").is_file(), "no merge in progress");
-    let idx = index(dir)?;
-    let mut original = head(dir)?;
+    let current = tip(dir)?.context("missing HEAD")?;
+    let original = snapshot(dir, Some(&current))?;
+    let mut idx = index(dir)?;
+    let applied = applied_paths(dir, &current, &original)?;
     let mut changes = Changes::default();
-    for (name, e) in &idx {
-        clean_previews(dir, name, e, &mut changes)?;
+    for (name, expected) in applied {
+        let before = original.get(&name);
+        let staged = idx.get(&name);
+        if before == staged {
+            continue;
+        }
+        // Conflicted paths initially keep the original working file. A
+        // chosen side is reproducible, a custom staged resolution is not.
+        let work = if let Some(conflict) = staged.filter(|e| e.conflict) {
+            ensure!(
+                expected.is_some_and(|e| e.conflict)
+                    && conflict.sides.get("ours").and_then(Option::as_ref) == before,
+                "inconsistent conflict for {name}"
+            );
+            clean_previews(dir, &name, conflict, &mut changes)?;
+            before
+        } else {
+            ensure!(
+                expected.as_ref() == staged
+                    || expected.is_some_and(|e| {
+                        e.conflict && e.sides.values().any(|side| side.as_ref() == staged)
+                    }),
+                "staged changes in {name} since merge; save them before aborting"
+            );
+            staged
+        };
+        let exists = work_path(dir, &name)?.try_exists()?;
+        if exists {
+            ensure!(
+                match work {
+                    Some(e) => clean(dir, &name, e)?,
+                    None => false,
+                },
+                "local changes in {name} since merge; move the file aside before aborting"
+            );
+        }
+        if let Some(entry) = before {
+            if work != before || !exists {
+                changes.write(&name, entry)?;
+            }
+            idx.insert(name, entry.clone());
+        } else {
+            if exists {
+                changes.remove(&name)?;
+            }
+            idx.remove(&name);
+        }
     }
-    replace_with(dir, &idx, &mut original, true, changes)?;
-    for name in ["MERGE_HEAD", "MERGE_MSG"] {
-        recovery::metadata(dir, &dir.join(name))?;
-    }
-    fs::remove_file(dir.join("MERGE_HEAD"))?;
-    if dir.join("MERGE_MSG").try_exists()? {
-        fs::remove_file(dir.join("MERGE_MSG"))?;
+    ensure!(!idx.values().any(|e| e.conflict), "incomplete merge state");
+    changes.commit(dir, &mut idx)?;
+    for name in ["MERGE_HEAD", "MERGE_MSG", "MERGE_STATE"] {
+        let path = dir.join(name);
+        if path.try_exists()? {
+            recovery::metadata(dir, &path)?;
+            fs::remove_file(path)?;
+        }
     }
     Ok(())
 }
@@ -261,13 +364,25 @@ fn combine(dir: &Path, base: &Index, sides: &BTreeMap<String, Index>) -> Result<
 }
 
 fn common(dir: &Path, current: &str, others: &[String]) -> Result<String> {
-    let mut candidates = walk(dir, current)?;
+    let mut candidates: HashSet<_> = walk(dir, current)?.into_iter().collect();
     for other in others {
         let history: HashSet<_> = walk(dir, other)?.into_iter().collect();
         candidates.retain(|id| history.contains(id));
     }
-    candidates
-        .into_iter()
+    // Common ancestors include all their parents. Removing each direct
+    // parent therefore removes every ancestor of a better common ancestor,
+    // even when an older commit is nearer via a previous merge.
+    let mut best = candidates.clone();
+    for id in candidates {
+        for parent in parents(&json_object(dir, &id, "commit")?)? {
+            best.remove(&parent);
+        }
+    }
+    ensure!(
+        best.len() <= 1,
+        "multiple merge bases; refusing an ambiguous merge"
+    );
+    best.into_iter()
         .next()
         .context("cannot merge unrelated histories")
 }
@@ -297,6 +412,7 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
         "specify branches to merge"
     );
     let message = message.unwrap_or_else(|| format!("Merge {}", args.join(", ")));
+    let single = args.len() == 1;
     let idx = index(dir)?;
     require_clean(dir, &idx)?;
     let current = tip(dir)?;
@@ -317,7 +433,14 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
             continue;
         }
         heads.push(id);
-        names.push(name);
+        // Keep the user-facing side name for pull while resolving its full ref.
+        names.push(if single && valid_ref(&name) {
+            name.strip_prefix("refs/remotes/")
+                .unwrap_or(&name)
+                .to_owned()
+        } else {
+            name
+        });
     }
     if heads.is_empty() {
         outln!("Already up to date.");
@@ -366,6 +489,16 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
     }
     for name in ["MERGE_HEAD", "MERGE_MSG"] {
         recovery::metadata(dir, &dir.join(name))?;
+    }
+    if pause || !conflicts.is_empty() {
+        let state = MergeState {
+            head: current,
+            parents: heads.clone(),
+            applied: changed_paths(&idx, &result),
+        };
+        let path = dir.join("MERGE_STATE");
+        recovery::metadata(dir, &path)?;
+        atomic(&path, &serde_json::to_vec(&state)?)?;
     }
     replace_with(dir, &idx, &mut result, false, changes)?;
     atomic(

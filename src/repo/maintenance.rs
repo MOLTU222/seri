@@ -29,7 +29,7 @@ fn index_entry(roots: &mut Roots, entry: &Value) -> Result<()> {
     Ok(())
 }
 
-fn roots(dir: &Path) -> Result<Roots> {
+fn roots(dir: &Path, mut expired: Option<&mut Vec<(PathBuf, String)>>) -> Result<Roots> {
     let mut roots = Vec::new();
     if let Some(id) = tip(dir)? {
         roots.push((id, "commit".to_owned()));
@@ -72,7 +72,11 @@ fn roots(dir: &Path) -> Result<Roots> {
     let logs = dir.join("logs");
     let cutoff = now().saturating_sub(retention);
     for name in ref_files(&logs)? {
-        for line in fs::read_to_string(logs.join(&name))?.lines() {
+        let path = logs.join(&name);
+        let data = fs::read_to_string(&path)?;
+        let mut kept = String::new();
+        let mut changed = false;
+        for line in data.lines() {
             let (data, _) = line.split_once('\t').context("missing reflog message")?;
             let mut fields = data.split_whitespace();
             let old = fields.next().context("missing reflog old ID")?;
@@ -89,12 +93,21 @@ fn roots(dir: &Path) -> Result<Roots> {
                 "invalid reflog entry in {name}"
             );
             if retention > 0 && time >= cutoff {
+                if expired.is_some() {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
                 for id in [old, new] {
                     if id != ZERO {
                         roots.push((id.to_owned(), ref_kind(&name).to_owned()));
                     }
                 }
+            } else {
+                changed = true;
             }
+        }
+        if changed && let Some(entries) = expired.as_mut() {
+            entries.push((path, kept));
         }
     }
     Ok(roots)
@@ -127,7 +140,8 @@ fn verify(dir: &Path, mut pending: Roots) -> Result<BTreeMap<String, String>> {
 fn gc(dir: &Path, now: bool) -> Result<()> {
     let _lock = remote::lock(dir)?;
     let ids = all_ids(dir)?;
-    let mut pending = roots(dir)?;
+    let mut expired = Vec::new();
+    let mut pending = roots(dir, Some(&mut expired))?;
     let age = if now {
         0
     } else {
@@ -153,6 +167,16 @@ fn gc(dir: &Path, now: bool) -> Result<()> {
             .map(|id| (id.clone(), String::new()))
             .collect(),
     )?;
+    // Expire log entries and objects in the same transaction. Otherwise
+    // raising the retention period can resurrect references to deleted IDs.
+    for (path, kept) in expired {
+        recovery::metadata(dir, &path)?;
+        if kept.is_empty() {
+            fs::remove_file(path)?;
+        } else {
+            atomic(&path, kept.as_bytes())?;
+        }
+    }
     let mut pruned = 0;
     for id in ids {
         if !live.contains_key(&id) {
@@ -176,7 +200,7 @@ pub(super) fn run(dir: &Path, cmd: &str, args: &[String]) -> Result<()> {
         }
         "fsck" => {
             ensure!(args.is_empty(), "usage: seri fsck");
-            let mut pending = roots(dir)?;
+            let mut pending = roots(dir, None)?;
             pending.extend(all_ids(dir)?.into_iter().map(|id| (id, String::new())));
             let seen = verify(dir, pending)?;
             outln!("Verified {} objects", seen.len());

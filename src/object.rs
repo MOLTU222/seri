@@ -35,6 +35,18 @@ pub fn path(dir: &Path, key: &str) -> PathBuf {
 pub fn atomic(path: &Path, data: &[u8]) -> Result<()> {
     let parent = path.parent().context("missing parent directory")?;
     fs::create_dir_all(parent)?;
+    // tempfile::persist uses Win32 paths directly. Leave room for the
+    // temporary filename, and never resolve the destination leaf itself.
+    #[cfg(windows)]
+    if path.as_os_str().len() >= 248 && !path.as_os_str().as_encoded_bytes().starts_with(br"\\?\") {
+        let parent = parent.canonicalize()?;
+        let leaf = path.file_name().context("missing file name")?;
+        return atomic_in(&parent, &parent.join(leaf), data);
+    }
+    atomic_in(parent, path, data)
+}
+
+fn atomic_in(parent: &Path, path: &Path, data: &[u8]) -> Result<()> {
     let mut f = tempfile::Builder::new()
         .suffix(".tmp")
         .tempfile_in(parent)?;

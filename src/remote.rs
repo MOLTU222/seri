@@ -284,7 +284,9 @@ fn receive(batch: &mut Batch<'_>, peer: &mut Peer, tips: &Advertisement) -> Resu
 
 fn fetch(dir: &Path, name: &str) -> Result<Advertisement> {
     let (peer, tips) = advertise(&url(dir, name)?)?;
-    fetch_from(dir, name, peer, tips)
+    // On Windows an incoming record's path can exceed MAX_PATH even
+    // though the workspace and final object path both fit.
+    fetch_from(&dir.canonicalize()?, name, peer, tips)
 }
 
 fn advertise(address: &str) -> Result<(Peer, Advertisement)> {
@@ -504,6 +506,10 @@ fn clone_repo(cwd: &Path, address: &str, target: Option<&str>) -> Result<()> {
         root.parent().context("invalid destination")?
     };
     fs::create_dir_all(parent)?;
+    // Resolve the existing parent only. The staging area, including its
+    // checkout and quarantine, inherits the Windows extended path prefix.
+    #[cfg(windows)]
+    let parent = parent.canonicalize()?;
     let staging = tempfile::Builder::new()
         .prefix(".seri-clone-")
         .tempdir_in(parent)?;
@@ -605,7 +611,9 @@ pub fn run(dir: &Path, cmd: &str, args: &[String]) -> Result<()> {
                 tips.refs.contains_key(&format!("refs/heads/{branch}")),
                 "unknown remote branch"
             );
-            repo::merge(dir, &[format!("{name}/{branch}")])
+            // A local branch or tag named origin/main can shadow the
+            // short spelling. Always integrate the just-fetched ref.
+            repo::merge(dir, &[format!("refs/remotes/{name}/{branch}")])
         }
         _ => bail!("invalid arguments for seri {cmd}"),
     }

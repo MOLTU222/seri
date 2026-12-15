@@ -26,12 +26,15 @@ stems, artwork and notes in the same repository.
 ## Compare two mixes
 
 Run these commands in a folder containing your original `mix.wav`.
-Set your name and email once per repository, or use `config --global`.
+Set a display name once per repository, or use `config --global`.
+Email is optional for ordinary commits. If you have set `user.email`
+globally in seri, that address will be included in new commits unless
+you override it in the repository. Check `seri config user.email` before
+sharing your history.
 
 ```sh
 seri init
 seri config user.name "Studio"
-seri config user.email "studio@example.invalid"
 seri add mix.wav
 seri commit -m "First bounce"
 seri tag v1
@@ -108,6 +111,18 @@ attribute selects the default behavior. After changing a rule, use
 `seri add --renormalize stems/bass.flac` with the original file in place.
 Changing a rule cannot recover metadata missing from an earlier version.
 
+## Keeping local changes safe
+
+- A new working repository includes a `.seriignore` example. Edit it to
+  add rules. The untouched example stays out of the index. Git metadata
+  directories and files named `.git` are excluded from new imports.
+- To audition an old take, use `show -o` with a new filename. A path
+  checkout only writes files present in the selected version. By default,
+  `restore --source` can also remove tracked files absent from that version.
+- During a merge, `merge --abort` preserves unrelated edits. If it stops
+  because you edited an affected file, save a separate copy before resolving
+  the conflict or retrying.
+
 ## Working with a team
 
 - Use `seri switch -c alternate` to try a different mix on a branch.
@@ -118,6 +133,16 @@ Changing a rule cannot recover metadata missing from an earlier version.
 - Use `seri fsck` to check a repository. After an interruption, free up
   disk space if needed, then run `seri fsck` and `seri status`. Keep
   the recovery files inside `.seri` intact.
+
+## Questions and feedback
+
+Use [GitHub Issues](https://github.com/MOLTU222/seri/issues) for questions,
+bug reports and feature requests. Search for a similar issue first. For a
+bug report, include your operating system, the output of `seri --version`,
+the commands you ran and what you expected. Remove private paths, personal
+details and unpublished recordings before sharing anything.
+
+For a possible security issue, follow the [private reporting instructions](SECURITY.md).
 
 ## Specification
 

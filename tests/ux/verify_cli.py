@@ -27,7 +27,7 @@ def check(root):
         return result
 
     run("init")
-    assert not (repo / ".seriignore").exists()
+    assert "*.reapeaks" in (repo / ".seriignore").read_text()
     (repo / "peak.reapeaks").write_bytes(b"noise")
     assert not run("status", "-s").stdout
     assert "config --global user.name" in run("commit", "--allow-empty", "-m", "no", rc=128).stderr

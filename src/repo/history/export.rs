@@ -34,7 +34,7 @@ fn destination(dir: &Path, file: &str, bare: bool) -> Result<PathBuf> {
         .and_then(|s| s.to_str())
         .context("invalid output path")?;
     ensure!(
-        safe_part(&leaf.nfc().collect::<String>()),
+        !leaf.eq_ignore_ascii_case(".git") && safe_part(&leaf.nfc().collect::<String>()),
         "invalid output name '{file}'"
     );
     // Resolve parent aliases before testing the repository boundary. Never
@@ -49,7 +49,8 @@ fn destination(dir: &Path, file: &str, bare: bool) -> Result<PathBuf> {
         !target.starts_with(&repo)
             && !parent
                 .components()
-                .any(|c| c.as_os_str().eq_ignore_ascii_case(".seri")),
+                .any(|c| c.as_os_str().eq_ignore_ascii_case(".seri")
+                    || c.as_os_str().eq_ignore_ascii_case(".git")),
         "cannot export into repository metadata"
     );
     ensure!(!target.try_exists()?, "output file '{file}' already exists");

@@ -52,7 +52,8 @@ fn media() -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("mix.wav", wav),
         ("take.aiff", aiff),
-        ("take.flac", flac),
+        ("take.flac", flac.clone()),
+        ("stem.flac", flac),
         (
             "notes.txt",
             "録音\r\nline two\nno newline".as_bytes().to_vec(),
@@ -65,6 +66,7 @@ fn media() -> Vec<(&'static str, Vec<u8>)> {
 fn historical_bytes_and_flac_samples_to_pipe_and_file() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();
+    fs::write(dir.join(".seriattributes"), b"stem.flac samples\n").unwrap();
     let files = media();
     for (name, original) in &files {
         fs::write(dir.join(name), original).unwrap();
@@ -73,7 +75,7 @@ fn historical_bytes_and_flac_samples_to_pipe_and_file() {
     let index: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join(".seri/index")).unwrap()).unwrap();
     for (name, _) in &files {
-        let kind = if matches!(*name, "notes.txt" | "bytes.bin") {
+        let kind = if matches!(*name, "notes.txt" | "bytes.bin" | "take.flac") {
             "blob"
         } else {
             "audio"
@@ -107,7 +109,7 @@ fn historical_bytes_and_flac_samples_to_pipe_and_file() {
                 .is_empty()
         );
         assert_eq!(piped, fs::read(dir.join(output)).unwrap());
-        if name == "take.flac" {
+        if name == "stem.flac" {
             assert_ne!(piped, original);
             assert_eq!(
                 flac::decode_audio(&piped).unwrap(),

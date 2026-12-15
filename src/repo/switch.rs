@@ -23,7 +23,10 @@ fn protect_changes(dir: &Path, current: &Index, staged: &Index, next: &mut Index
     for name in current.keys().chain(staged.keys()).collect::<BTreeSet<_>>() {
         let local = staged.get(name);
         let before = current.get(name);
-        if before == next.get(name) {
+        if equivalent(dir, before, next.get(name))? {
+            if local == before {
+                continue;
+            }
             // The switch has no work to do for this path. Preserve staged
             // edits, additions and deletions. replace() leaves it untouched.
             if let Some(entry) = local {
@@ -31,7 +34,7 @@ fn protect_changes(dir: &Path, current: &Index, staged: &Index, next: &mut Index
             } else {
                 next.remove(name);
             }
-        } else if local != next.get(name) {
+        } else if !equivalent(dir, local, next.get(name))? {
             let dirty = match local {
                 Some(entry) => local != before || !clean(dir, name, entry)?,
                 None => true,
@@ -96,6 +99,7 @@ fn change(dir: &Path, target: &str, options: Options) -> Result<()> {
         if target == "HEAD" {
             selected = current.clone();
         } else if valid_ref(&reference) && read_ref(dir, &reference)?.as_ref() == Some(&id) {
+            check_spelling(dir, &ref_path(dir, &reference)?)?;
             selected = Some(target.to_owned());
         }
     }
@@ -118,6 +122,7 @@ fn change(dir: &Path, target: &str, options: Options) -> Result<()> {
     let head = selected
         .as_ref()
         .map_or_else(|| id.clone(), |name| format!("ref: refs/heads/{name}"));
+    recovery::metadata(dir, &dir.join("HEAD"))?;
     atomic(&dir.join("HEAD"), format!("{head}\n").as_bytes())?;
     let from = current.as_deref().or(old.as_deref()).unwrap_or("HEAD");
     let to = selected.as_deref().unwrap_or(&id);

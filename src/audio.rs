@@ -1,6 +1,8 @@
 //! Audio files (B.6). PCM is deinterleaved in blocks. The sample bits are
 //! always moved as integers, including NaNs, infinities and signed zero.
 mod envelope;
+mod flac_file;
+use flac_file::decode_file;
 mod olafit;
 mod rsfit;
 mod tempo;
@@ -8,7 +10,11 @@ mod tempo;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::{
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+    path::Path,
+};
 
 use crate::{
     codec::{self, flac},
@@ -19,6 +25,12 @@ use crate::{
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Wav,
+    Rf64,
+    Bw64,
+    W64,
+    Caf,
+    #[serde(rename = "aifc-le")]
+    AifcLe,
     Aiff,
     Flac,
 }
@@ -40,8 +52,16 @@ impl Sample {
 }
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Order {
+    Le,
+    Be,
+}
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Format {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    order: Option<Order>,
     kind: Kind,
     sample: Sample,
     bits: u8,
@@ -64,16 +84,21 @@ impl Format {
                         && self.sample == Sample::I
                         && matches!(self.bits, 16 | 24)
                 }
-                Kind::Wav | Kind::Aiff => match self.sample {
-                    Sample::F => self.bits == 32,
-                    Sample::I => {
-                        matches!(self.bits, 16 | 24 | 32)
-                            || (self.kind == Kind::Wav && self.bits == 8)
-                    }
+                _ => match self.sample {
+                    Sample::F => matches!(self.bits, 32 | 64),
+                    Sample::I => matches!(self.bits, 8 | 16 | 24 | 32),
                 },
             }
     }
-
+    fn word(self) -> usize {
+        if self.bits == 64 { 8 } else { 4 }
+    }
+    fn unsigned(self) -> bool {
+        matches!(self.kind, Kind::Wav | Kind::Rf64 | Kind::Bw64 | Kind::W64)
+    }
+    fn big(self) -> bool {
+        self.kind == Kind::Aiff || self.order == Some(Order::Be)
+    }
     fn width(self) -> usize {
         usize::from(self.bits) / 8
     }
@@ -91,11 +116,11 @@ impl Format {
     // Sign-extend a whole number of bytes. Float words go through unchanged.
     fn unpack(self, bytes: &[u8]) -> [u8; 4] {
         let width = self.width();
-        if width == 1 {
+        if width == 1 && self.unsigned() {
             return (i32::from(bytes[0]) - 128).to_le_bytes();
         }
         let mut word = [0; 4];
-        let value = if self.kind == Kind::Aiff {
+        let value = if self.big() {
             word[..width].copy_from_slice(bytes);
             i32::from_be_bytes(word)
         } else {
@@ -107,9 +132,9 @@ impl Format {
 
     fn pack(self, pcm: &[u8], output: &mut Vec<u8>) {
         let bytes = &pcm[..self.width()];
-        if self.bits == 8 {
+        if self.bits == 8 && self.unsigned() {
             output.push(bytes[0] ^ 128);
-        } else if self.kind == Kind::Aiff {
+        } else if self.big() {
             output.extend(bytes.iter().rev());
         } else {
             output.extend_from_slice(bytes);
@@ -175,6 +200,11 @@ impl<'a> Audio<'a> {
         );
         let audio = Self::deserialize(value).context("audio fields")?;
         let fmt = audio.format;
+        ensure!(
+            (fmt.kind == Kind::Caf) == value["format"].get("order").is_some()
+                && (fmt.kind == Kind::Caf) == fmt.order.is_some(),
+            "bad byte order"
+        );
         ensure!(fmt.supported(), "unsupported audio format");
         ensure!(
             audio.block > 0 && audio.restart > 0 && (audio.carry as u64) < 1 << 53,
@@ -206,11 +236,11 @@ impl<'a> Audio<'a> {
             let payload = fmt.payload.context("missing payload")?;
             ensure!(
                 audio.parts.is_some_and(object::valid_id)
-                    && audio.file.exact == "bytes"
+                    && matches!(audio.file.exact.as_str(), Some("bytes" | "samples"))
                     && audio.frames.checked_mul(fmt.stride()) == Some(payload)
                     && prefix
                         .checked_add(payload)
-                        .is_some_and(|end| end <= audio.file.size),
+                        .is_some_and(|end| audio.file.exact == "samples" || end <= audio.file.size),
                 "invalid container metadata"
             );
         }
@@ -225,26 +255,45 @@ impl<'a> Audio<'a> {
     ) -> Result<()> {
         for (row, bounds) in self.blocks.iter().zip(self.offsets.windows(2)) {
             let n = bounds[1] - bounds[0];
-            let mut channels = Vec::with_capacity(row.len());
-            for id in row {
-                let pcm = codec::read(dir, id)?;
-                let bytes = &pcm.data;
-                ensure!(
-                    pcm.kind == "pcm"
-                        && bytes.len() >= 10
-                        && bytes[0] == self.format.sample.marker()
-                        && bytes[1] == self.format.bits
-                        && bytes[2..10] == (n as u64).to_le_bytes()
-                        && n.checked_mul(4) == Some(bytes.len() - 10),
-                    "incompatible PCM {id}"
-                );
-                channels.push(pcm);
-            }
-            consume(&channels, n)?;
+            consume(&self.row(dir, row, n)?, n)?;
         }
         Ok(())
     }
-
+    fn row(&self, dir: &Path, row: &[&str], n: usize) -> Result<Vec<codec::Object>> {
+        let mut channels = Vec::with_capacity(row.len());
+        for id in row {
+            let pcm = codec::read(dir, id)?;
+            let bytes = &pcm.data;
+            ensure!(
+                pcm.kind == "pcm"
+                    && bytes.len() >= 10
+                    && bytes[0] == self.format.sample.marker()
+                    && bytes[1] == self.format.bits
+                    && bytes[2..10] == (n as u64).to_le_bytes()
+                    && n.checked_mul(self.format.word()) == Some(bytes.len() - 10),
+                "incompatible PCM {id}"
+            );
+            channels.push(pcm);
+        }
+        Ok(channels)
+    }
+    fn read_range(&self, dir: &Path, mut start: usize, n: usize) -> Result<Vec<Vec<u8>>> {
+        let w = self.format.word();
+        let mut channels = vec![Vec::new(); self.format.channels];
+        let end = start + n;
+        while start < end {
+            let j = self.offsets.partition_point(|&p| p <= start) - 1;
+            let stop = end.min(self.offsets[j + 1]);
+            let pcm = self.row(dir, &self.blocks[j], self.offsets[j + 1] - self.offsets[j])?;
+            let off = 10 + (start - self.offsets[j]) * w;
+            for (dst, ch) in channels.iter_mut().zip(pcm) {
+                dst.extend(&ch.data[off..off + (stop - start) * w]);
+            }
+            start = stop;
+        }
+        Ok(channels)
+    }
+    #[cfg(test)]
     fn planar(&self, dir: &Path) -> Result<Vec<Vec<i32>>> {
         let mut samples = vec![Vec::new(); self.format.channels];
         self.visit(dir, |pcm, n| {
@@ -262,152 +311,24 @@ pub fn validate(audio: &Value) -> Result<()> {
     Audio::parse(audio).map(drop)
 }
 
-// RIFF and IFF both use sizes excluding the chunk header and any pad byte.
-// Reject duplicate sample ranges, which B.6 cannot represent as a single slice.
-fn chunks(data: &[u8], wav: bool) -> Option<(&[u8], usize, usize)> {
-    let size = |bytes: &[u8]| {
-        let word = bytes.try_into().ok()?;
-        Some(if wav {
-            u32::from_le_bytes(word)
-        } else {
-            u32::from_be_bytes(word)
-        } as usize)
-    };
-    let end = 8usize.checked_add(size(data.get(4..8)?)?)?;
-    let data = data.get(..end)?;
-    let (format_tag, sample_tag) = if wav {
-        (b"fmt ", b"data")
-    } else {
-        (b"COMM", b"SSND")
-    };
-    let mut format = None;
-    let mut samples = None;
-    let mut pos = 12;
-    while pos < end {
-        let header = data.get(pos..)?.get(..8)?;
-        pos += 8;
-        let len = size(&header[4..])?;
-        let chunk = data.get(pos..)?.get(..len)?;
-        if &header[..4] == format_tag && format.replace(chunk).is_some() {
-            return None;
-        }
-        if &header[..4] == sample_tag && samples.replace((pos, len)).is_some() {
-            return None;
-        }
-        pos = pos.checked_add(len)?.checked_add(len & 1)?;
-    }
-    let (offset, length) = samples?;
-    Some((format?, offset, length))
-}
-
-fn wave(data: &[u8]) -> Option<Format> {
-    let (header, prefix, payload) = chunks(data, true)?;
-    let field = |at| Some(u16::from_le_bytes(header.get(at..at + 2)?.try_into().ok()?));
-    let bits = u8::try_from(field(14)?).ok()?;
-    let mut code = field(0)?;
-    if code == 0xfffe {
-        // WAVE_FORMAT_EXTENSIBLE, with the PCM or IEEE float subtype GUID.
-        if field(16)? < 22
-            || ![0, u16::from(bits)].contains(&field(18)?)
-            || header.get(26..40)? != [0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71]
-        {
-            return None;
-        }
-        code = field(24)?;
-    }
-    let format = Format {
-        kind: Kind::Wav,
-        sample: match code {
-            1 => Sample::I,
-            3 => Sample::F,
-            _ => return None,
-        },
-        bits,
-        channels: field(2)? as usize,
-        rate: u32::from_le_bytes(header.get(4..8)?.try_into().ok()?),
-        prefix: Some(prefix),
-        payload: Some(payload),
-    };
-    (format.supported()
-        && format.stride() == field(12)? as usize
-        && payload.is_multiple_of(format.stride()))
-    .then_some(format)
-}
-
-// AIFF stores an extended-precision, big-endian rate. Only integral Hz fit B.6.
-fn aiff_rate(bytes: &[u8]) -> Option<u32> {
-    let exponent = u16::from_be_bytes(bytes.get(..2)?.try_into().ok()?).checked_sub(16383)?;
-    let mantissa = u64::from_be_bytes(bytes.get(2..10)?.try_into().ok()?);
-    if exponent > 31 || mantissa >> 63 != 1 {
-        return None;
-    }
-    let shift = 63 - exponent;
-    let rate = mantissa >> shift;
-    ((rate << shift) == mantissa).then_some(rate as u32)
-}
-
-fn aiff(data: &[u8], compressed: bool) -> Option<Format> {
-    let (header, sound, len) = chunks(data, false)?;
-    let sample = if compressed {
-        match header.get(18..22)? {
-            b"NONE" | b"twos" => Sample::I,
-            b"fl32" | b"FL32" => Sample::F,
-            _ => return None,
-        }
-    } else {
-        Sample::I
-    };
-    let mut format = Format {
-        kind: Kind::Aiff,
-        sample,
-        bits: u8::try_from(u16::from_be_bytes(header.get(6..8)?.try_into().ok()?)).ok()?,
-        channels: u16::from_be_bytes(header.get(..2)?.try_into().ok()?) as usize,
-        rate: aiff_rate(header.get(8..18)?)?,
-        prefix: None,
-        payload: None,
-    };
-    if !format.supported() {
-        return None;
-    }
-    let frames = u32::from_be_bytes(header.get(2..6)?.try_into().ok()?) as usize;
-    let offset = u32::from_be_bytes(data.get(sound..)?.get(..4)?.try_into().ok()?) as usize;
-    let skip = 8usize.checked_add(offset)?;
-    let payload = frames.checked_mul(format.stride())?;
-    if skip.checked_add(payload)? > len {
-        return None;
-    }
-    format.prefix = Some(sound.checked_add(skip)?);
-    format.payload = Some(payload);
-    Some(format)
-}
-
+mod container;
+use container::scan;
+#[cfg(test)]
 fn container(data: &[u8]) -> Option<Format> {
-    match (data.get(..4)?, data.get(8..12)?) {
-        (b"RIFF", b"WAVE") => wave(data),
-        (b"FORM", b"AIFF") => aiff(data, false),
-        (b"FORM", b"AIFC") => aiff(data, true),
-        _ => None,
-    }
+    scan(data.len(), |p, n| {
+        Some(data.get(p..p.checked_add(n)?)?.to_vec())
+    })
 }
-
 enum Input<'a> {
     Interleaved(&'a [u8]),
-    Flac(Vec<Vec<i32>>),
 }
 
 impl Input<'_> {
-    fn frames(&self, format: Format) -> usize {
-        match self {
-            Self::Interleaved(bytes) => bytes.len() / format.stride(),
-            Self::Flac(channels) => channels[0].len(),
-        }
-    }
-
     fn block(&self, format: Format, channel: usize, start: usize, end: usize) -> Result<Vec<u8>> {
         let n = end - start;
         let mut pcm = Vec::new();
         pcm.try_reserve_exact(
-            n.checked_mul(4)
+            n.checked_mul(format.word())
                 .and_then(|s| s.checked_add(10))
                 .context("block too large")?,
         )?;
@@ -418,12 +339,16 @@ impl Input<'_> {
                 let stride = format.stride();
                 let offset = channel * format.width();
                 for frame in bytes[start * stride..end * stride].chunks_exact(stride) {
-                    pcm.extend(format.unpack(&frame[offset..offset + format.width()]));
-                }
-            }
-            Self::Flac(channels) => {
-                for sample in &channels[channel][start..end] {
-                    pcm.extend(sample.to_le_bytes());
+                    let b = &frame[offset..offset + format.width()];
+                    if format.bits == 64 {
+                        if format.big() {
+                            pcm.extend(b.iter().rev())
+                        } else {
+                            pcm.extend(b)
+                        }
+                    } else {
+                        pcm.extend(format.unpack(b));
+                    }
                 }
             }
         }
@@ -433,6 +358,7 @@ impl Input<'_> {
 
 #[derive(Clone, Copy)]
 pub struct Settings {
+    pub budget: f64,
     pub seconds: f64,
     pub carry: f64,
     pub restart: usize,
@@ -447,41 +373,96 @@ pub fn import(
     settings: Settings,
     old: Option<&Value>,
 ) -> Result<Option<String>> {
+    import_stream(
+        dir,
+        &mut Cursor::new(data),
+        data.len(),
+        exact_bytes,
+        settings,
+        old,
+    )
+}
+pub(crate) fn import_path(
+    dir: &Path,
+    path: &Path,
+    exact: bool,
+    settings: Settings,
+    old: Option<&Value>,
+) -> Result<Option<String>> {
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    ensure!(size < 1 << 53, "file exceeds JSON size limit");
+    import_stream(dir, &mut f, usize::try_from(size)?, exact, settings, old)
+}
+fn detect(f: &mut (impl Read + Seek), size: usize) -> Option<Format> {
+    scan(size, |p, n| {
+        f.seek(SeekFrom::Start(p as u64)).ok()?;
+        let mut b = vec![0; n];
+        f.read_exact(&mut b).ok()?;
+        Some(b)
+    })
+}
+fn import_stream(
+    dir: &Path,
+    f: &mut (impl Read + Seek),
+    size: usize,
+    exact_bytes: bool,
+    settings: Settings,
+    old: Option<&Value>,
+) -> Result<Option<String>> {
+    let started = std::time::Instant::now();
     let Settings {
         seconds,
         carry,
         restart,
         policy,
+        budget,
     } = settings;
-    let (format, input, parts) = if let Some(format) = container(data) {
+    let mut hash = Sha256::new();
+    let mut suffix = vec![];
+    let (format, mut flac_input, parts, frames) = if let Some(format) = detect(f, size) {
         let start = format.prefix.context("missing prefix")?;
-        let end = start + format.payload.context("missing payload")?;
-        let mut parts = data[..start].to_vec();
-        parts.extend_from_slice(&data[end..]);
-        let id = object::put(dir, "blob", &parts)?;
-        (format, Input::Interleaved(&data[start..end]), Some(id))
-    } else if !exact_bytes && data.starts_with(b"fLaC") {
-        let Ok((rate, bits, channels)) = flac::decode_audio(data) else {
-            return Ok(None);
-        };
-        let format = Format {
-            kind: Kind::Flac,
-            sample: Sample::I,
-            bits,
-            channels: channels.len(),
-            rate,
-            prefix: None,
-            payload: None,
-        };
-        if !format.supported() {
+        let payload = format.payload.context("missing payload")?;
+        let end = start + payload;
+        ensure!((size - payload) as u64 <= 1 << 32, "audio parts too large");
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size - payload)?;
+        bytes.resize(size - payload, 0);
+        f.seek(SeekFrom::Start(end as u64))?;
+        f.read_exact(&mut bytes[start..])?;
+        f.rewind()?;
+        f.read_exact(&mut bytes[..start])?;
+        hash.update(&bytes[..start]);
+        let id = object::put(dir, "blob", &bytes)?;
+        suffix = bytes.split_off(start);
+        (format, None, Some(id), payload / format.stride())
+    } else if !exact_bytes && size >= 4 {
+        f.rewind()?;
+        let mut magic = [0; 4];
+        f.read_exact(&mut magic)?;
+        if &magic != b"fLaC" {
             return Ok(None);
         }
-        (format, Input::Flac(channels), None)
+        f.rewind()?;
+        let Ok((format, decoded, frames)) = decode_file(f) else {
+            return Ok(None);
+        };
+        f.rewind()?;
+        std::io::copy(f, &mut hash)?;
+        (format, Some(decoded), None, frames)
     } else {
         return Ok(None);
     };
 
-    let block = (seconds * f64::from(format.rate)).round();
+    ensure!(
+        budget.is_finite() && budget >= 0. && seconds.is_finite(),
+        "invalid audio budget"
+    );
+    let available =
+        || started.elapsed().as_secs_f64() < budget * frames as f64 / f64::from(format.rate);
+    let block = (seconds * f64::from(format.rate))
+        .round()
+        .min(((64 << 20) / (format.word() * format.channels)) as f64);
     let carry = (carry * f64::from(format.rate)).round();
     ensure!(
         (1.0..=i32::MAX as f64).contains(&block)
@@ -490,12 +471,19 @@ pub fn import(
         "invalid audio block settings"
     );
     let block = block as usize;
-    let frames = input.frames(format);
+
     let parent = old.map(Audio::parse).transpose()?.filter(|a| {
-        a.format.same_samples(format) && format.sample == Sample::I && format.bits <= 24
+        a.format.same_samples(format)
+            && (format.bits <= 24 || format.sample == Sample::F && format.bits == 32)
     });
     let tracks = match &parent {
-        Some(previous) if policy.try_gain && policy.max_depth > 0 => {
+        Some(previous)
+            if available()
+                && format.sample == Sample::I
+                && previous.frames <= (64 << 20) / (4 * format.channels)
+                && policy.try_gain
+                && policy.max_depth > 0 =>
+        {
             tempo::tracks(dir, previous, frames)?
         }
         _ => Vec::new(),
@@ -503,6 +491,7 @@ pub fn import(
     let mut blocks = Vec::new();
     let mut lens = Vec::new();
     let mut start = 0;
+    let mut buffer = Vec::new();
     while start < frames {
         let n = block.min(frames - start);
         let end = start + n;
@@ -512,9 +501,17 @@ pub fn import(
             a.blocks.get(index)
         });
         let mut row = Vec::with_capacity(format.channels);
+        buffer.resize(n * format.stride(), 0);
+        if let Some(decoded) = flac_input.as_mut() {
+            decoded.read_exact(&mut buffer)?;
+        } else {
+            f.read_exact(&mut buffer)?;
+            hash.update(&buffer);
+        }
+        let input = Input::Interleaved(&buffer);
         for ch in 0..format.channels {
-            let pcm = input.block(format, ch, start, end)?;
-            let base = aligned.map(|ids| ids[ch]);
+            let pcm = input.block(format, ch, 0, n)?;
+            let base = aligned.filter(|_| available()).map(|ids| ids[ch]);
             row.push(object::store_with_candidate(
                 dir,
                 "pcm",
@@ -522,10 +519,10 @@ pub fn import(
                 base,
                 policy,
                 |full_size| match tracks.get(ch) {
-                    Some(track) => {
+                    Some(track) if available() => {
                         track.candidate(&pcm, start, frames, policy.max_depth, full_size)
                     }
-                    None => Ok(None),
+                    _ => Ok(None),
                 },
             )?);
         }
@@ -539,9 +536,10 @@ pub fn import(
     } else {
         "bytes"
     };
+    hash.update(suffix);
     let audio = json!({"format":format, "parts":parts, "frames":frames, "block":block,
                         "carry":carry as usize, "restart":restart, "blocks":blocks, "lens":lens,
-                        "file":{"sha256":object::sha256(data), "size":data.len(), "exact":exact}});
+                        "file":{"sha256":hex::encode(hash.finalize()), "size":size, "exact":exact}});
     Ok(Some(object::put(
         dir,
         "audio",
@@ -552,20 +550,18 @@ pub fn import(
 /// Reassemble the container from authenticated PCM records and check the
 /// result before exposing it to the working tree.
 pub fn restore(dir: &Path, audio: &Value) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    restore_to(dir, audio, &mut out)?;
+    Ok(out)
+}
+pub(crate) fn restore_to(dir: &Path, audio: &Value, mut dst: impl Write) -> Result<String> {
     let audio = Audio::parse(audio)?;
     let fmt = audio.format;
     if fmt.kind == Kind::Flac {
-        let channels = audio.planar(dir)?;
-        let output = flac::encode_audio(fmt.rate, fmt.bits, &channels)?;
-        let (rate, bits, check) = flac::decode_audio(&output)?;
-        ensure!(
-            rate == fmt.rate && bits == fmt.bits && check == channels,
-            "FLAC round trip mismatch"
-        );
-        return Ok(output);
+        return flac_file::restore(dir, &audio, dst);
     }
     let parts = codec::read(dir, audio.parts.context("missing audio parts")?)?;
-    let mut output = parts.data;
+    let output = parts.data;
     let prefix = fmt.prefix.context("missing prefix")?;
     ensure!(
         parts.kind == "blob"
@@ -576,26 +572,88 @@ pub fn restore(dir: &Path, audio: &Value) -> Result<Vec<u8>> {
                 == Some(audio.file.size),
         "invalid audio parts"
     );
-    let suffix = output.split_off(prefix);
+    let payload = fmt.payload.context("missing payload")?;
+    let parsed = scan(audio.file.size, |p, n| {
+        let offset = if p >= prefix + payload {
+            p - payload
+        } else if p.checked_add(n)? <= prefix {
+            p
+        } else {
+            return None;
+        };
+        Some(output.get(offset..offset.checked_add(n)?)?.to_vec())
+    });
+    ensure!(parsed == Some(fmt), "audio format mismatch");
+    let mut hash = Sha256::new();
+    let mut emit = |b: &[u8]| -> Result<()> {
+        hash.update(b);
+        dst.write_all(b)?;
+        Ok(())
+    };
+    emit(&output[..prefix])?;
+    let mut buf = Vec::new();
     audio.visit(dir, |pcm, n| {
-        output.try_reserve(n.checked_mul(fmt.stride()).context("block too large")?)?;
+        buf.clear();
+        buf.try_reserve(n.checked_mul(fmt.stride()).context("block too large")?)?;
         for i in 0..n {
-            let offset = 10 + 4 * i;
-            for channel in pcm {
-                fmt.pack(&channel.data[offset..offset + 4], &mut output);
+            let off = 10 + fmt.word() * i;
+            for c in pcm {
+                fmt.pack(&c.data[off..], &mut buf);
+            }
+        }
+        emit(&buf)
+    })?;
+    emit(&output[prefix..])?;
+    let sum = hex::encode(hash.finalize());
+    ensure!(sum == audio.file.sha256, "audio checksum mismatch");
+    Ok(sum)
+}
+fn sample_hash(fmt: Format, frames: usize) -> Sha256 {
+    let mut h = Sha256::new();
+    h.update(b"samples");
+    h.update(fmt.rate.to_le_bytes());
+    h.update([fmt.bits, fmt.sample.marker(), fmt.channels as u8]);
+    h.update((frames as u64).to_le_bytes());
+    h
+}
+pub(crate) fn content(dir: &Path, value: &Value) -> Result<(usize, String)> {
+    let a = Audio::parse(value)?;
+    if a.file.exact == "bytes" {
+        return Ok((a.file.size, restore_to(dir, value, std::io::sink())?));
+    }
+    let mut h = sample_hash(a.format, a.frames);
+    let w = a.format.word();
+    a.visit(dir, |row, n| {
+        for j in 0..n {
+            for ch in row {
+                h.update(&ch.data[10 + w * j..10 + w * (j + 1)])
             }
         }
         Ok(())
     })?;
-    output.try_reserve(suffix.len())?;
-    output.extend_from_slice(&suffix);
-    ensure!(
-        object::sha256(&output) == audio.file.sha256 && container(&output) == Some(fmt),
-        "audio checksum or format mismatch"
-    );
-    Ok(output)
+    Ok((a.frames, format!("samples:{}", hex::encode(h.finalize()))))
 }
-
+pub(crate) fn matches_samples(dir: &Path, value: &Value, path: &Path) -> Result<bool> {
+    let a = Audio::parse(value)?;
+    let mut f = std::fs::File::open(path)?;
+    let Ok((fmt, mut data, n)) = decode_file(&mut f) else {
+        return Ok(false);
+    };
+    if !a.format.same_samples(fmt) || a.frames != n {
+        return Ok(false);
+    }
+    let mut buf = Vec::new();
+    let mut same = true;
+    a.visit(dir, |row, n| {
+        buf.resize(n * fmt.stride(), 0);
+        data.read_exact(&mut buf)?;
+        for (i, c) in row.iter().enumerate() {
+            same &= Input::Interleaved(&buf).block(fmt, i, 0, n)? == c.data;
+        }
+        Ok(())
+    })?;
+    Ok(same)
+}
 fn time(frame: usize, rate: u32) -> String {
     let ms = (frame as u128 * 1000) / u128::from(rate);
     format!("{}:{:02}.{:03}", ms / 60000, ms / 1000 % 60, ms % 1000)
@@ -629,85 +687,96 @@ pub fn describe(dir: &Path, old: &Value, new: &Value) -> Result<String> {
             details(&after)
         ));
     }
-    let rate = before.format.rate;
     if before.blocks == after.blocks && before.offsets == after.offsets {
         return Ok("no sample changes".to_owned());
     }
-    let left = before.planar(dir)?;
-    let right = after.planar(dir)?;
-    Ok(sample_spans(
-        &left,
-        &right,
-        before.frames,
-        after.frames,
-        rate,
-    ))
+    spans(dir, &before, after.frames, |p, n| {
+        after.read_range(dir, p, n)
+    })
 }
 
-/// Compare directly with working samples, without writing objects or the index.
-pub(crate) fn describe_work(dir: &Path, old: &Value, bytes: &[u8]) -> Result<Option<String>> {
+pub(crate) fn describe_work(dir: &Path, old: &Value, path: &Path) -> Result<Option<String>> {
     let before = Audio::parse(old)?;
-    let right = if let Some(fmt) = container(bytes) {
-        if !before.format.same_samples(fmt) {
-            return Ok(Some("format changed".into()));
+    let mut f = std::fs::File::open(path)?;
+    let size = usize::try_from(f.metadata()?.len())?;
+    let (fmt, frames, offset) = if let Some(fmt) = detect(&mut f, size) {
+        (
+            fmt,
+            fmt.payload.context("missing payload")? / fmt.stride(),
+            fmt.prefix.context("missing prefix")?,
+        )
+    } else {
+        f.rewind()?;
+        let mut magic = [0; 4];
+        if f.read_exact(&mut magic).is_err() || &magic != b"fLaC" {
+            return Ok(None);
         }
-        let start = fmt.prefix.context("missing audio prefix")?;
-        let length = fmt.payload.context("missing audio payload")?;
-        let input = Input::Interleaved(&bytes[start..start + length]);
-        let mut channels = Vec::new();
-        for ch in 0..fmt.channels {
-            let data = input.block(fmt, ch, 0, input.frames(fmt))?;
-            channels.push(object::samples(&data).collect::<Vec<_>>());
-        }
-        channels
-    } else if bytes.starts_with(b"fLaC") {
-        let Ok((rate, bits, channels)) = flac::decode_audio(bytes) else {
+        let Ok((fmt, decoded, frames)) = decode_file(&mut f) else {
             return Ok(None);
         };
-        if before.format.rate != rate
-            || before.format.bits != bits
-            || before.format.channels != channels.len()
-            || before.format.sample != Sample::I
-        {
-            return Ok(Some("format changed".into()));
-        }
-        channels
-    } else {
-        return Ok(None);
+        f = decoded;
+        (fmt, frames, 0)
     };
-    let frames = right.first().context("empty audio channels")?.len();
-    Ok(Some(sample_spans(
-        &before.planar(dir)?,
-        &right,
-        before.frames,
-        frames,
-        before.format.rate,
-    )))
+    if !before.format.same_samples(fmt) {
+        return Ok(Some("format changed".into()));
+    }
+    spans(dir, &before, frames, |p, n| {
+        f.seek(SeekFrom::Start((offset + p * fmt.stride()) as u64))?;
+        let mut data = vec![0; n * fmt.stride()];
+        f.read_exact(&mut data)?;
+        let input = Input::Interleaved(&data);
+        (0..fmt.channels)
+            .map(|ch| Ok(input.block(fmt, ch, 0, n)?.split_off(10)))
+            .collect()
+    })
+    .map(Some)
 }
-
-fn sample_spans(
-    left: &[Vec<i32>],
-    right: &[Vec<i32>],
-    old_len: usize,
+fn spans(
+    dir: &Path,
+    before: &Audio<'_>,
     new_len: usize,
-    rate: u32,
-) -> String {
+    mut read: impl FnMut(usize, usize) -> Result<Vec<Vec<u8>>>,
+) -> Result<String> {
+    let old_len = before.frames;
+    let rate = before.format.rate;
+    let w = before.format.word();
     let common = old_len.min(new_len);
-    let same = |i: usize, j: usize| left.iter().zip(right).all(|(a, b)| a[i] == b[j]);
-    let start = (0..common).take_while(|&i| same(i, i)).count();
-    let tail = (0..common - start)
-        .take_while(|&i| same(old_len - 1 - i, new_len - 1 - i))
-        .count();
+    let mut count = |reverse: bool, limit: usize| -> Result<usize> {
+        let mut done = 0;
+        while done < limit {
+            let n = (limit - done).min((16 << 20) / (w * before.format.channels));
+            let pos = |len| if reverse { len - done - n } else { done };
+            let left = before.read_range(dir, pos(old_len), n)?;
+            let right = read(pos(new_len), n)?;
+            if left != right {
+                for j in 0..n {
+                    let i = if reverse { n - 1 - j } else { j };
+                    let range = i * w..(i + 1) * w;
+                    if left
+                        .iter()
+                        .zip(&right)
+                        .any(|(a, b)| a[range.clone()] != b[range.clone()])
+                    {
+                        return Ok(done + j);
+                    }
+                }
+            }
+            done += n;
+        }
+        Ok(done)
+    };
+    let start = count(false, common)?;
+    let tail = count(true, common - start)?;
     let end_old = old_len - tail;
     let end_new = new_len - tail;
     let span = |end| format!("{}-{}", time(start, rate), time(end, rate));
-    match (end_old == start, end_new == start) {
+    Ok(match (end_old == start, end_new == start) {
         (true, true) => "no sample changes".to_owned(),
         (true, false) => format!("added {}", span(end_new)),
         (false, true) => format!("removed {}", span(end_old)),
         (false, false) if end_old == end_new => format!("changed {}", span(end_new)),
         _ => format!("changed {} -> {}", span(end_old), span(end_new)),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -720,6 +789,7 @@ mod tests {
             bytes,
             false,
             Settings {
+                budget: 3.,
                 seconds: 0.25,
                 carry: 0.125,
                 restart: 4,
@@ -859,6 +929,7 @@ mod tests {
                     &bytes,
                     true,
                     Settings {
+                        budget: 3.,
                         seconds: 1.,
                         carry: 0.,
                         restart: 4,
@@ -924,7 +995,7 @@ mod tests {
         for end in 0..original.len() {
             assert!(container(&original[..end]).is_none());
         }
-        assert!(container(&wav(3, 64, &[0; 8])).is_none());
+        assert!(container(&wav(3, 64, &[0; 8])).is_some());
         let audio = save(dir, &original)?;
         for (key, value) in [
             ("/format/rate", json!(0)),
@@ -940,7 +1011,7 @@ mod tests {
             ("/lens", json!([-1, 4])),
             ("/lens", json!([true, 2])),
             ("/lens", json!([2, 1.0])),
-            ("/file/exact", json!("samples")),
+            ("/file/exact", json!("unknown")),
             ("/file/exact", json!(false)),
             ("/file/exact", json!(true)),
             ("/parts", Value::Null),

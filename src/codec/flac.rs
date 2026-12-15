@@ -1,6 +1,7 @@
 //! FLAC (RFC 9639). Keep unscaled sample values, including non-byte bit depths.
 //! The record layer requires mono, while audio files may use up to 8 channels.
 use anyhow::{Context, Result, bail, ensure};
+use std::io::Read;
 
 const BLOCK: usize = 4096;
 const FIXED: [&[i32]; 5] = [&[], &[1], &[2, -1], &[3, -3, 1], &[4, -6, 4, -1]];
@@ -196,22 +197,46 @@ pub(super) fn mono(bytes: &[u8], expected: usize) -> Result<Vec<i32>> {
 }
 
 fn decode_stream(bytes: &[u8], expected: Option<usize>) -> Result<(u32, u8, Vec<Vec<i32>>)> {
-    ensure!(bytes.starts_with(b"fLaC"), "bad FLAC magic");
-    let mut pos = 4usize;
-    loop {
-        let meta = bytes.get(pos..pos + 4).context("short FLAC metadata")?;
-        let tag = meta[0] & 127;
-        let size = u32::from_be_bytes([0, meta[1], meta[2], meta[3]]) as usize;
-        if pos == 4 {
-            ensure!(tag == 0 && size == 34, "invalid STREAMINFO");
-        } else {
-            ensure!(tag != 0 && tag != 127, "invalid FLAC metadata block");
+    let mut samples = Vec::new();
+    let (rate, bits, ch, _) = stream(bytes, expected, |block| {
+        if samples.is_empty() {
+            samples.resize_with(block.len(), Vec::new)
         }
-        pos += 4 + size;
-        ensure!(pos <= bytes.len(), "truncated FLAC metadata");
-        if meta[0] & 128 != 0 {
-            break;
+        for (dst, v) in samples.iter_mut().zip(block) {
+            dst.try_reserve(v.len())?;
+            dst.extend_from_slice(v)
         }
+        Ok(())
+    })?;
+    samples.resize_with(ch, Vec::new);
+    Ok((rate, bits, samples))
+}
+/// Decode one frame at a time. A frame may straddle any read boundary.
+pub(crate) fn stream(
+    mut input: impl std::io::Read,
+    expected: Option<usize>,
+    mut consume: impl FnMut(&[Vec<i32>]) -> Result<()>,
+) -> Result<(u32, u8, usize, usize)> {
+    let mut bytes = [0; 42];
+    input.read_exact(&mut bytes)?;
+    ensure!(
+        bytes.starts_with(b"fLaC") && bytes[4] & 127 == 0 && bytes[5..8] == [0, 0, 34],
+        "invalid STREAMINFO"
+    );
+    let mut more = bytes[4] & 128 == 0;
+    while more {
+        let mut meta = [0; 4];
+        input.read_exact(&mut meta)?;
+        ensure!(
+            !matches!(meta[0] & 127, 0 | 127),
+            "invalid FLAC metadata block"
+        );
+        more = meta[0] & 128 == 0;
+        let size = u32::from_be_bytes([0, meta[1], meta[2], meta[3]]) as u64;
+        ensure!(
+            std::io::copy(&mut input.by_ref().take(size), &mut std::io::sink())? == size,
+            "short FLAC metadata"
+        );
     }
     let min_block = u16::from_be_bytes([bytes[8], bytes[9]]) as usize;
     let max_block = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
@@ -232,119 +257,154 @@ fn decode_stream(bytes: &[u8], expected: Option<usize>) -> Result<(u32, u8, Vec<
             "wrong FLAC sample count"
         );
     }
-    let mut samples = vec![Vec::<i32>::new(); channels];
+    let mut seen = 0usize;
     let mut frame_no = 0;
     let mut strategy = None;
-    while pos < bytes.len() {
-        let frame = &bytes[pos..];
-        let mut r = Reader {
-            bytes: frame,
-            at: 0,
+    let mut buf = Vec::new();
+    let mut start = 0;
+    let mut eof = false;
+    loop {
+        if !eof && buf.len() - start < 65536 {
+            buf.drain(..start);
+            start = 0;
+            let read = input.by_ref().take(131072).read_to_end(&mut buf)?;
+            eof = read < 131072;
+        }
+        if start == buf.len() {
+            break;
+        }
+        let frame = &buf[start..];
+        let decode = || -> Result<_> {
+            let mut r = Reader {
+                bytes: frame,
+                at: 0,
+            };
+            ensure!(
+                r.take(15)? == 0x7ffc,
+                "invalid FLAC frame sync or trailing data"
+            );
+            let variable = r.take(1)? == 1;
+
+            let block_code = r.take(4)?;
+            let rate_code = r.take(4)?;
+            let assignment = r.take(4)?;
+            let frame_channels = match assignment {
+                0..=7 => assignment as usize + 1,
+                8..=10 => 2,
+                _ => bail!("invalid FLAC channel assignment"),
+            };
+            ensure!(
+                channels == frame_channels,
+                "inconsistent FLAC channel count"
+            );
+            let width = match r.take(3)? {
+                0 => bits,
+                1 => 8,
+                2 => 12,
+                4 => 16,
+                5 => 20,
+                6 => 24,
+                _ => bail!("invalid FLAC bit depth"),
+            };
+            ensure!(
+                bits == width && r.take(1)? == 0,
+                "invalid FLAC frame header"
+            );
+            let number = r.number()?;
+
+            ensure!(
+                number == if variable { seen as u64 } else { frame_no },
+                "discontinuous FLAC frames"
+            );
+            let n = match block_code {
+                0 => bail!("invalid FLAC block size"),
+                1 => 192,
+                2..=5 => 576 << (block_code - 2),
+                6 => r.take(8)? as usize + 1,
+                7 => r.take(16)? as usize + 1,
+                _ => 256 << (block_code - 8),
+            };
+            ensure!(
+                n <= max_block && expected.is_none_or(|count| n <= count - seen),
+                "oversized FLAC block"
+            );
+            match rate_code {
+                12 => {
+                    r.take(8)?;
+                }
+                13 | 14 => {
+                    r.take(16)?;
+                }
+                15 => bail!("reserved FLAC rate"),
+                _ => {}
+            }
+            let head_crc = crc8(&frame[..r.at / 8]);
+            ensure!(head_crc == r.take(8)? as u8, "FLAC header CRC mismatch");
+            let mut block = Vec::new();
+            for c in 0..channels {
+                let side = matches!((assignment, c), (8 | 10, 1) | (9, 0));
+                block.push(r.channel(n, bits + u32::from(side))?);
+            }
+            ensure!(
+                r.take((8 - r.at % 8) as u32 % 8)? == 0,
+                "nonzero FLAC padding"
+            );
+            let checksum = crc16(&frame[..r.at / 8]);
+            ensure!(checksum == r.take(16)? as u16, "FLAC frame CRC mismatch");
+            if assignment >= 8 {
+                let limit = 1i32 << (bits - 1);
+                for i in 0..n {
+                    let (a, b) = (block[0][i], block[1][i]);
+                    let (l, r) = match assignment {
+                        8 => (a, a - b),
+                        9 => (a + b, b),
+                        _ => (a + ((b + 1) >> 1), a - (b >> 1)),
+                    };
+                    ensure!(
+                        (-limit..limit).contains(&l) && (-limit..limit).contains(&r),
+                        "FLAC stereo overflow"
+                    );
+                    block[0][i] = l;
+                    block[1][i] = r;
+                }
+            }
+            Ok((block, r.at / 8, n, variable))
         };
-        ensure!(
-            r.take(15)? == 0x7ffc,
-            "invalid FLAC frame sync or trailing data"
-        );
-        let variable = r.take(1)? == 1;
+        let (block, used, n, variable) = match decode() {
+            Ok(v) => v,
+            Err(err)
+                if !eof
+                    && frame.len() < (1 << 24)
+                    && matches!(
+                        err.to_string().as_str(),
+                        "truncated FLAC stream" | "unfinished FLAC unary code"
+                    ) =>
+            {
+                let len = frame.len() as u64;
+                let read = input.by_ref().take(len).read_to_end(&mut buf)?;
+                eof = (read as u64) < len;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         ensure!(
             *strategy.get_or_insert(variable) == variable,
             "FLAC blocking strategy changed"
         );
-        let block_code = r.take(4)?;
-        let rate_code = r.take(4)?;
-        let assignment = r.take(4)?;
-        let frame_channels = match assignment {
-            0..=7 => assignment as usize + 1,
-            8..=10 => 2,
-            _ => bail!("invalid FLAC channel assignment"),
-        };
-        ensure!(
-            channels == frame_channels,
-            "inconsistent FLAC channel count"
-        );
-        let width = match r.take(3)? {
-            0 => bits,
-            1 => 8,
-            2 => 12,
-            4 => 16,
-            5 => 20,
-            6 => 24,
-            _ => bail!("invalid FLAC bit depth"),
-        };
-        ensure!(
-            bits == width && r.take(1)? == 0,
-            "invalid FLAC frame header"
-        );
-        let number = r.number()?;
-        let seen = samples[0].len();
-        ensure!(
-            number == if variable { seen as u64 } else { frame_no },
-            "discontinuous FLAC frames"
-        );
-        let n = match block_code {
-            0 => bail!("invalid FLAC block size"),
-            1 => 192,
-            2..=5 => 576 << (block_code - 2),
-            6 => r.take(8)? as usize + 1,
-            7 => r.take(16)? as usize + 1,
-            _ => 256 << (block_code - 8),
-        };
-        ensure!(
-            n <= max_block && expected.is_none_or(|count| n <= count - seen),
-            "oversized FLAC block"
-        );
-        match rate_code {
-            12 => {
-                r.take(8)?;
-            }
-            13 | 14 => {
-                r.take(16)?;
-            }
-            15 => bail!("reserved FLAC rate"),
-            _ => {}
-        }
-        let head_crc = crc8(&frame[..r.at / 8]);
-        ensure!(head_crc == r.take(8)? as u8, "FLAC header CRC mismatch");
-        let mut block = Vec::new();
-        for c in 0..channels {
-            let side = matches!((assignment, c), (8 | 10, 1) | (9, 0));
-            block.push(r.channel(n, bits + u32::from(side))?);
+        start += used;
+        if n < min_block && start == buf.len() && !eof {
+            eof = input.by_ref().take(1).read_to_end(&mut buf)? == 0
         }
         ensure!(
-            r.take((8 - r.at % 8) as u32 % 8)? == 0,
-            "nonzero FLAC padding"
-        );
-        let checksum = crc16(&frame[..r.at / 8]);
-        ensure!(checksum == r.take(16)? as u16, "FLAC frame CRC mismatch");
-        pos += r.at / 8;
-        ensure!(
-            n >= min_block || pos == bytes.len(),
+            n >= min_block || start == buf.len() && eof,
             "undersized FLAC block"
         );
-        if assignment >= 8 {
-            let limit = 1i32 << (bits - 1);
-            for i in 0..n {
-                let (a, b) = (block[0][i], block[1][i]);
-                let (l, r) = match assignment {
-                    8 => (a, a - b),
-                    9 => (a + b, b),
-                    _ => (a + ((b + 1) >> 1), a - (b >> 1)),
-                };
-                ensure!(
-                    (-limit..limit).contains(&l) && (-limit..limit).contains(&r),
-                    "FLAC stereo overflow"
-                );
-                block[0][i] = l;
-                block[1][i] = r;
-            }
-        }
-        for (dst, src) in samples.iter_mut().zip(block) {
-            dst.try_reserve(n)?;
-            dst.extend(src);
-        }
+        seen = seen.checked_add(n).context("too many samples")?;
+        ensure!((seen as u64) < 1 << 36, "too many FLAC samples");
+        consume(&block)?;
         frame_no += 1;
     }
-    let actual = samples[0].len();
+    let actual = seen;
     ensure!(
         total == 0 || total == actual as u64,
         "FLAC STREAMINFO count mismatch"
@@ -353,7 +413,7 @@ fn decode_stream(bytes: &[u8], expected: Option<usize>) -> Result<(u32, u8, Vec<
         expected.is_none_or(|n| n == actual),
         "wrong number of FLAC samples"
     );
-    Ok((rate, bits as u8, samples))
+    Ok((rate, bits as u8, channels, seen))
 }
 
 struct Writer<'a> {
@@ -466,31 +526,41 @@ pub(super) fn encode(rate: u32, bits: u8, channels: &[&[i32]]) -> Result<Vec<u8>
             "invalid FLAC samples"
         );
     }
+    let mut bytes = stream_header(rate, bits, channels.len(), n);
+    for (frame, start) in (0..n).step_by(BLOCK).enumerate() {
+        let end = (start + BLOCK).min(n);
+        let slices = channels.iter().map(|x| &x[start..end]).collect::<Vec<_>>();
+        bytes.extend(encode_frame(&slices, bits, frame as u32));
+    }
+    Ok(bytes)
+}
+pub(crate) fn stream_header(rate: u32, bits: u8, count: usize, n: usize) -> Vec<u8> {
     let mut bytes = b"fLaC\x80\0\0\x22\x10\0\x10\0".to_vec();
     bytes.resize(18, 0);
     let info = (u64::from(rate) << 44)
-        | (((channels.len() - 1) as u64) << 41)
+        | (((count - 1) as u64) << 41)
         | (u64::from(bits - 1) << 36)
         | n as u64;
     bytes.extend(info.to_be_bytes());
     bytes.resize(42, 0); // Optional STREAMINFO MD5 unknown.
-    for (frame, start) in (0..n).step_by(BLOCK).enumerate() {
-        let end = (start + BLOCK).min(n);
-        let at = bytes.len();
-        bytes.extend([0xff, 0xf8, 0x70, ((channels.len() - 1) as u8) << 4]);
-        write_number(&mut bytes, frame as u32);
-        bytes.extend(((end - start - 1) as u16).to_be_bytes());
-        bytes.push(crc8(&bytes[at..]));
-        let mut writer = Writer {
-            dst: &mut bytes,
-            used: 0,
-        };
-        for x in channels {
-            writer.channel(&x[start..end], u32::from(bits));
-        }
-        bytes.extend(crc16(&bytes[at..]).to_be_bytes());
+    bytes
+}
+pub(crate) fn encode_frame(channels: &[&[i32]], bits: u8, frame: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let at = bytes.len();
+    bytes.extend([0xff, 0xf8, 0x70, ((channels.len() - 1) as u8) << 4]);
+    write_number(&mut bytes, frame);
+    bytes.extend(((channels[0].len() - 1) as u16).to_be_bytes());
+    bytes.push(crc8(&bytes[at..]));
+    let mut writer = Writer {
+        dst: &mut bytes,
+        used: 0,
+    };
+    for x in channels {
+        writer.channel(x, u32::from(bits));
     }
-    Ok(bytes)
+    bytes.extend(crc16(&bytes[at..]).to_be_bytes());
+    bytes
 }
 
 #[cfg(test)]

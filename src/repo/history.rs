@@ -82,6 +82,7 @@ pub(super) fn commit(dir: &Path, mut args: Vec<String>) -> Result<()> {
         for name in ["MERGE_HEAD", "MERGE_MSG"] {
             let p = dir.join(name);
             if p.exists() {
+                recovery::metadata(dir, &p)?;
                 fs::remove_file(p)?
             }
         }

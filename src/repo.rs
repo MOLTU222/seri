@@ -1,6 +1,7 @@
 //! Repository discovery, config, refs and revision syntax.
 mod clock;
 mod diff;
+pub(crate) mod recovery;
 use clock::local_offset;
 mod bases;
 use bases::check_bases;
@@ -94,7 +95,7 @@ pub(crate) fn files(root: &Path) -> Result<Vec<String>> {
     out.sort();
     Ok(out)
 }
-fn all_ids(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn all_ids(dir: &Path) -> Result<Vec<String>> {
     let mut ids = vec![];
     for name in files(&dir.join("objects"))? {
         if name.ends_with(".tmp") {
@@ -427,17 +428,50 @@ pub(crate) fn checked_out(dir: &Path, candidate: &str) -> Result<bool> {
     }
     // A different spelling on a case-insensitive volume may still refer
     // to the branch selected by HEAD. Protect it even on a forced update.
-    #[cfg(windows)]
-    {
-        let selected = ref_path(dir, &format!("refs/heads/{current}"))?;
-        let target = ref_path(dir, &format!("refs/heads/{candidate}"))?;
-        if selected.try_exists()? && target.try_exists()? {
-            return Ok(selected.canonicalize()? == target.canonicalize()?);
-        }
-        Ok(current.eq_ignore_ascii_case(candidate))
+    let selected = ref_path(dir, &format!("refs/heads/{current}"))?;
+    let target = ref_path(dir, &format!("refs/heads/{candidate}"))?;
+    if selected.try_exists()? && target.try_exists()? {
+        return Ok(same_file::is_same_file(selected, target)?);
     }
-    #[cfg(not(windows))]
-    Ok(false)
+    Ok(current.eq_ignore_ascii_case(candidate))
+}
+
+// Probe the repository volume, including case-sensitive APFS and Windows
+// directories. No probe file needs to be created.
+pub(crate) fn folds_case(dir: &Path) -> Result<bool> {
+    let a = dir.join("HEAD");
+    let b = dir.join("head");
+    Ok(a.try_exists()? && b.try_exists()? && same_file::is_same_file(a, b)?)
+}
+pub(crate) fn check_spelling(dir: &Path, path: &Path) -> Result<()> {
+    use unicode_normalization::UnicodeNormalization;
+    if !folds_case(dir)? {
+        return Ok(());
+    }
+    let mut p = dir.to_owned();
+    for part in path.strip_prefix(dir)?.iter() {
+        let child = p.join(part);
+        if !child.try_exists()? {
+            break;
+        }
+        let expected = part.to_str().context("invalid path")?;
+        let mut found = false;
+        for item in fs::read_dir(&p)? {
+            let item = item?;
+            if item
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.nfc().eq(expected.nfc()))
+                && same_file::is_same_file(item.path(), &child)?
+            {
+                found = true;
+                break;
+            }
+        }
+        ensure!(found, "case collision: {}", path.display());
+        p = child;
+    }
+    Ok(())
 }
 pub(crate) fn read_ref(dir: &Path, name: &str) -> Result<Option<String>> {
     let path = ref_path(dir, name)?;
@@ -465,7 +499,12 @@ pub fn log_ref(
     fs::create_dir_all(p.parent().context("log path")?)?;
     let timestamp = now();
     let offset = local_offset(timestamp)?;
-    let mut f = fs::OpenOptions::new().create(true).append(true).open(p)?;
+    recovery::metadata(dir, &p)?;
+    let mut f = if p.try_exists()? {
+        fs::read(&p)?
+    } else {
+        Vec::new()
+    };
     writeln!(
         f,
         "{} {} {timestamp} {offset}\t{}",
@@ -473,12 +512,13 @@ pub fn log_ref(
         new.unwrap_or(ZERO),
         msg.replace(['\n', '\r', '\t'], " ")
     )?;
-    f.sync_all()?;
-    Ok(())
+    atomic(&p, &f)
 }
 pub(crate) fn write_ref(dir: &Path, name: &str, new: Option<&str>, msg: &str) -> Result<()> {
     let old = read_ref(dir, name)?;
     let path = ref_path(dir, name)?;
+    check_spelling(dir, &path)?;
+    recovery::metadata(dir, &path)?;
     if let Some(k) = new {
         ensure!(valid_id(k), "invalid ref ID");
         atomic(&path, format!("{k}\n").as_bytes())?
@@ -639,7 +679,7 @@ pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
         return remote::run(&cwd, cmd, &args);
     }
     let dir = discover(&cwd)?;
-    match cmd {
+    let command = || match cmd {
         "remote" | "fetch" | "push" | "pull" => remote::run(&dir, cmd, &args),
         "config" => configure(Some(&dir), &args),
         "verify-commit" | "verify-tag" => sign::verify(&dir, cmd, args),
@@ -659,6 +699,14 @@ pub fn run(cmd: &str, mut args: Vec<String>) -> Result<()> {
                 "status" | "add" | "rm" | "mv" | "restore" => worktree::run(&dir, cmd, args),
                 _ => bail!("unknown command {cmd}"),
             }
+        }
+    };
+    match cmd {
+        "add" | "commit" | "switch" | "checkout" | "restore" | "merge" | "rm" | "gc" | "fetch"
+        | "pull" => recovery::run(&dir, command),
+        _ => {
+            let _guard = recovery::enter(&dir, matches!(cmd, "tag" | "branch" | "mv" | "push"))?;
+            command()
         }
     }
 }

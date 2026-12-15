@@ -70,11 +70,6 @@ def fixtures():
 
 
 def digest(name, data):
-    if name.endswith(".flac"):
-        # B.6 permits different FLAC streams for identical samples.
-        with sf.SoundFile(io.BytesIO(data)) as f:
-            metadata = f"{f.samplerate}/{f.channels}/{f.subtype}/".encode()
-            data = metadata + f.read(dtype="int32").tobytes()
     return hashlib.sha256(data).hexdigest()
 
 
@@ -90,6 +85,8 @@ def exercise(root, writer, reader):
         for name, data in files.items():
             (root / name).write_bytes(data)
         run(writer, "add", *files)
+        entries = json.loads((root/".seri/index").read_bytes())["entries"]
+        assert entries["preview.flac"]["kind"] == "blob"
         run(writer, "commit", "-m", message)
         check_metadata(root)
 
@@ -104,7 +101,7 @@ def exercise(root, writer, reader):
             header = json.loads(f.read(size))
             encodings.append(header["enc"])
             types.append(header["type"])
-    if types.count("audio") < 3 or "blob" not in types:
+    if types.count("audio") < 2 or "blob" not in types:
         raise AssertionError(f"expected distinct audio and binary objects, got {types}")
 
     run(reader, "fsck")

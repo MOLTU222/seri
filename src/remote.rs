@@ -123,57 +123,87 @@ pub(crate) fn lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
-// A later delta in the same transfer may read an earlier record, so verified
-// objects are visible during the transfer. Only keys created here roll back.
+// Quarantine both put and fetch. Delta operands can be read through this
+// temporary view without publishing half of an unvalidated graph.
 struct Batch<'a> {
-    dir: &'a Path,
+    target: &'a Path,
+    view: tempfile::TempDir,
     created: HashMap<String, String>,
 }
-
 impl<'a> Batch<'a> {
-    fn new(dir: &'a Path) -> Self {
-        Self {
-            dir,
-            created: HashMap::new(),
+    fn new(target: &'a Path) -> Result<Self> {
+        let scratch = repo::recovery::scratch(target);
+        let view = tempfile::Builder::new()
+            .prefix("incoming-")
+            .tempdir_in(scratch.as_deref().unwrap_or(target))?;
+        ensure!(
+            !target.join("objects").is_symlink(),
+            "symlink in object path"
+        );
+        for id in repo::all_ids(target)? {
+            let src = object::path(target, &id);
+            let dst = object::path(view.path(), &id);
+            ensure!(
+                !src.is_symlink() && !src.parent().is_some_and(Path::is_symlink),
+                "symlink in object path"
+            );
+            fs::create_dir_all(dst.parent().context("object path")?)?;
+            if fs::hard_link(&src, &dst).is_err() {
+                fs::copy(src, dst)?;
+            }
         }
+        Ok(Self {
+            target,
+            view,
+            created: HashMap::new(),
+        })
     }
     fn insert(&mut self, id: &str, kind: &str, record: &[u8]) -> Result<()> {
         ensure!(object::valid_id(id), "invalid object ID");
-        let path = object::path(self.dir, id);
-        ensure!(
-            !self.dir.join("objects").is_symlink()
-                && !path.parent().is_some_and(Path::is_symlink)
-                && !path.is_symlink(),
-            "symbolic link in object path"
-        );
+        let path = object::path(self.view.path(), id);
         if path.try_exists()? {
-            codec::read(self.dir, id)?;
+            codec::read(self.view.path(), id)?;
         } else {
             object::atomic(&path, record)?;
             self.created.insert(id.to_owned(), kind.to_owned());
         }
         Ok(())
     }
-    fn commit(mut self) -> Result<()> {
-        // Fetch sees the audio descriptor before its parts and PCM blocks.
-        // Validate complete files once those links have arrived, while the
-        // rollback guard still owns all objects created by this transfer.
+    fn commit(self) -> Result<()> {
+        let dir = self.view.path();
         for (id, kind) in &self.created {
             if kind == "audio" {
-                let obj = codec::read(self.dir, id)?;
-                crate::audio::restore(self.dir, &object::parse(&obj.data)?)
+                let obj = codec::read(dir, id)?;
+                crate::audio::restore_to(dir, &object::parse(&obj.data)?, std::io::sink())
                     .with_context(|| format!("invalid received audio {id}"))?;
             }
         }
-        self.created.clear();
-        Ok(())
-    }
-}
-impl Drop for Batch<'_> {
-    fn drop(&mut self) {
-        for id in self.created.keys() {
-            let _ = fs::remove_file(object::path(self.dir, id));
+        let mut installed = Vec::new();
+        let result = (|| -> Result<()> {
+            for id in self.created.keys() {
+                let path = object::path(self.target, id);
+                let parent = path.parent().context("object path")?;
+                ensure!(
+                    !parent.is_symlink() && !path.is_symlink(),
+                    "symbolic link in object path"
+                );
+                fs::create_dir_all(parent)?;
+                if path.try_exists()? {
+                    codec::read(self.target, id)?;
+                    continue;
+                }
+                repo::recovery::metadata(self.target, &path)?;
+                fs::rename(object::path(dir, id), &path)?;
+                installed.push(path);
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for path in installed {
+                let _ = fs::remove_file(path);
+            }
         }
+        result
     }
 }
 
@@ -182,7 +212,8 @@ fn tracking(dir: &Path, remote: &str, branch: &str) -> Result<PathBuf> {
 }
 
 fn receive(batch: &mut Batch<'_>, peer: &mut Peer, tips: &Advertisement) -> Result<()> {
-    let dir = batch.dir;
+    let view = batch.view.path().to_owned();
+    let dir = view.as_path();
     let mut todo = tips
         .refs
         .values()
@@ -225,7 +256,8 @@ fn receive(batch: &mut Batch<'_>, peer: &mut Peer, tips: &Advertisement) -> Resu
                 active.remove(&id);
                 record
             };
-            let obj = codec::decode(dir, &record)?;
+            let obj =
+                codec::decode(dir, &record).with_context(|| format!("received object {id}"))?;
             ensure!(
                 object::id(&obj.kind, &obj.data) == id,
                 "wrong object received for {id}"
@@ -268,7 +300,7 @@ fn fetch_from(
     tips: Advertisement,
 ) -> Result<Advertisement> {
     let _lock = lock(dir)?;
-    let mut batch = Batch::new(dir);
+    let mut batch = Batch::new(dir)?;
     receive(&mut batch, &mut peer, &tips)?;
     peer.bye()?;
     let mut updates = Vec::new();
@@ -277,6 +309,7 @@ fn fetch_from(
             updates.push((tracking(dir, name, branch)?, id));
         } else {
             let path = repo::ref_path(dir, reference)?;
+            repo::check_spelling(dir, &path)?;
             if !path.try_exists()? {
                 updates.push((path, id));
             }
@@ -285,6 +318,8 @@ fn fetch_from(
     let n = batch.created.len();
     batch.commit()?;
     for (path, id) in updates {
+        repo::check_spelling(dir, &path)?;
+        repo::recovery::metadata(dir, &path)?;
         object::atomic(&path, format!("{id}\n").as_bytes())?;
     }
     outln!("Fetched {n} objects from {name}");
@@ -397,6 +432,7 @@ fn push(dir: &Path, name: &str, requested: Option<&str>, tags: bool, force: bool
     }
     peer.bye()?;
     if let Some((path, tip)) = track {
+        repo::check_spelling(dir, &path)?;
         object::atomic(&path, format!("{tip}\n").as_bytes())?;
     }
     outln!("Pushed {} objects to {name}", ids.len());
@@ -436,6 +472,7 @@ fn push_delete(dir: &Path, name: &str, target: &str) -> Result<()> {
     if let Some(path) = tracked
         && path.is_file()
     {
+        repo::check_spelling(dir, &path)?;
         fs::remove_file(path)?;
     }
     outln!("Deleted {reference} from {name}");
@@ -454,14 +491,23 @@ fn clone_repo(cwd: &Path, address: &str, target: Option<&str>) -> Result<()> {
         "missing folder"
     );
     let root = cwd.join(name);
+    let existed = root.try_exists()?;
     ensure!(
-        !root.try_exists()? || fs::read_dir(&root)?.next().is_none(),
+        !existed || fs::read_dir(&root)?.next().is_none(),
         "destination is not empty"
     );
     // Validate compatibility before creating even an empty destination.
     let (peer, tips) = advertise(&wire::location(address)?)?;
-    fs::create_dir_all(&root)?;
-    let dir = repo::init(&root, false)?;
+    let parent = if existed {
+        root.as_path()
+    } else {
+        root.parent().context("invalid destination")?
+    };
+    fs::create_dir_all(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".seri-clone-")
+        .tempdir_in(parent)?;
+    let dir = repo::init(staging.path(), false)?;
     add_remote(&dir, "origin", address)?;
     let remote = fetch_from(&dir, "origin", peer, tips)?;
     match remote.head {
@@ -476,6 +522,35 @@ fn clone_repo(cwd: &Path, address: &str, target: Option<&str>) -> Result<()> {
         }
         Some(id) => repo::checkout(&dir, &id, true)?,
         None => {}
+    }
+    if !existed {
+        fs::rename(staging.path(), &root)?;
+        return Ok(());
+    }
+    // An existing destination can be the caller's current directory or
+    // a mount point. Keep its identity and stage on that same volume.
+    let mut moves = fs::read_dir(staging.path())?
+        .map(|item| {
+            let item = item?;
+            Ok((item.path(), root.join(item.file_name())))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    moves.sort_by_key(|(_, to)| to.file_name().is_some_and(|n| n == ".seri"));
+    for (i, (from, to)) in moves.iter().enumerate() {
+        let install = || -> Result<()> {
+            ensure!(
+                !to.is_symlink() && !to.try_exists()?,
+                "destination is not empty"
+            );
+            fs::rename(from, to)?;
+            Ok(())
+        };
+        if let Err(err) = install() {
+            for (old, new) in moves[..i].iter().rev() {
+                fs::rename(new, old).context("could not roll back clone")?;
+            }
+            return Err(err);
+        }
     }
     Ok(())
 }

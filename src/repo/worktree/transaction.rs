@@ -73,6 +73,7 @@ impl Changes {
                 exists,
                 entry,
                 staged: None,
+                scratch: recovery::scratch(dir),
                 backup: None,
                 installed: false,
             });
@@ -85,6 +86,8 @@ impl Changes {
                 #[cfg(windows)]
                 reservations.push(reserve(&temp).map_err(|e| failure(&target.name, &e))?);
                 target.staged = Some(temp);
+            } else {
+                recovery::file(dir, &target.name, &target.path, target.exists, None)?;
             }
         }
         install(&mut targets, || save(dir, index))?;
@@ -129,6 +132,7 @@ struct Target {
     exists: bool,
     entry: Option<Entry>,
     staged: Option<TempPath>,
+    scratch: Option<PathBuf>,
     backup: Option<TempDir>,
     installed: bool,
 }
@@ -136,11 +140,13 @@ struct Target {
 impl Target {
     fn prepare(&self, dir: &Path, mut entry: Entry, index: &mut Index) -> Result<TempPath> {
         let parent = self.path.parent().context("missing file parent")?;
-        let bytes = entry.bytes(dir)?;
+
+        let scratch = recovery::scratch(dir);
+        let parent = scratch.as_deref().unwrap_or(parent);
         let mut temp = tempfile::Builder::new()
             .suffix(".tmp")
             .tempfile_in(parent)?;
-        temp.write_all(&bytes)?;
+        let sum = entry.write_to(dir, &mut temp)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -150,11 +156,12 @@ impl Target {
         }
         temp.as_file().sync_all()?;
         let path = temp.into_temp_path();
+        recovery::file(dir, &self.name, &self.path, self.exists, Some(sum.clone()))?;
         // A worktree-only restore can differ from the staged version.
         if let Some(staged) = index.get_mut(&self.name)
             && *staged == entry
         {
-            entry.stat(&path, &bytes)?;
+            entry.stat(&path, sum)?;
             *staged = entry;
         }
         Ok(path)
@@ -166,7 +173,7 @@ impl Target {
             let parent = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
             let backup = tempfile::Builder::new()
                 .prefix(".seri-")
-                .tempdir_in(parent)?;
+                .tempdir_in(self.scratch.as_deref().unwrap_or(parent))?;
             fs::rename(&self.path, backup.path().join("original"))?;
             self.backup = Some(backup);
         }
@@ -262,6 +269,7 @@ mod tests {
                 exists,
                 entry: None,
                 staged,
+                scratch: None,
                 backup: None,
                 installed: false,
             })

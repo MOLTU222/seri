@@ -1,5 +1,6 @@
 //! SRO1 records (B.2–B.3). The ID always covers the decoded, validated object.
 mod delta;
+pub(crate) mod fdelta;
 pub mod flac;
 pub(crate) mod poly;
 mod residual;
@@ -90,7 +91,7 @@ fn pcm(kind: u8, bits: u8, n: usize) -> Result<Vec<u8>> {
     ensure!(n as u64 <= MAX_N as u64, "too many samples");
     let mut data = Vec::new();
     data.try_reserve_exact(
-        n.checked_mul(4)
+        n.checked_mul(if bits == 64 { 8 } else { 4 })
             .and_then(|s| s.checked_add(10))
             .context("PCM too large")?,
     )?;
@@ -109,14 +110,20 @@ fn keyframe(enc: &str, p: &Value, body: &[u8]) -> Result<Vec<u8>> {
         fields(p, &["kind", "bits", "n"], &[])?;
         let (kind, bits) = match p["kind"].as_str() {
             Some("i") => (b'i', number(&p["bits"], 1, 32)? as u8),
-            Some("f") => (b'f', number(&p["bits"], 32, 32)? as u8),
+            Some("f") if matches!(int(&p["bits"])?, 32 | 64) => (b'f', int(&p["bits"])? as u8),
             _ => bail!("unknown plane kind"),
         };
-        let bytes = decompress(body, &[], n as u64 * 4)?;
-        ensure!(bytes.len() as u64 == n as u64 * 4, "planes size mismatch");
+        let width = if bits == 64 { 8 } else { 4 };
+        let bytes = decompress(body, &[], n as u64 * width)?;
+        ensure!(
+            bytes.len() as u64 == n as u64 * width,
+            "planes size mismatch"
+        );
         let mut data = pcm(kind, bits, n)?;
         for j in 0..n {
-            data.extend([bytes[j], bytes[j + n], bytes[j + 2 * n], bytes[j + 3 * n]]);
+            for i in 0..width as usize {
+                data.push(bytes[j + i * n]);
+            }
         }
         return Ok(data);
     }
@@ -211,6 +218,7 @@ struct Header {
 }
 
 fn header(record: &[u8]) -> Result<Header> {
+    ensure!(record.len() as u64 <= u32::MAX as u64, "record too large");
     ensure!(record.starts_with(b"SRO1"), "bad record magic");
     let len = u32::from_le_bytes(record.get(4..8).context("short record")?.try_into()?) as usize;
     ensure!(len <= MAX_HEADER, "record header too long");
@@ -226,6 +234,13 @@ fn header(record: &[u8]) -> Result<Header> {
         !enc.starts_with("x-"),
         "missing local extension: encoding {enc:?}"
     );
+    ensure!(
+        matches!(
+            kind.as_str(),
+            "blob" | "tree" | "pcm" | "audio" | "commit" | "tag"
+        ),
+        "unknown object type {kind}"
+    );
     let params = h["p"].take();
     let p = &params;
     let mut expected = HashSet::new();
@@ -234,6 +249,12 @@ fn header(record: &[u8]) -> Result<Header> {
         ("pcm", "flac" | "planes" | "f32int") => {}
         ("blob", "bindelta") => {
             fields(p, &["base"], &[])?;
+            expected.insert(identifier(&p["base"])?);
+        }
+        ("pcm", "fdelta") => {
+            fields(p, &["base", "depth", "n"], &[])?;
+            number(&p["depth"], 1, 64)?;
+            number(&p["n"], 1, MAX_N)?;
             expected.insert(identifier(&p["base"])?);
         }
         ("pcm", "delta") => {
@@ -294,6 +315,16 @@ fn unpack(header: Header, body: &[u8], objects: &HashMap<String, Object>) -> Res
                 .context("missing bindelta base")?;
             ensure!(base.kind == "blob", "bindelta base is not a blob");
             decompress(body, &base.data, MAX_ZSTD)?
+        }
+        "fdelta" => {
+            ensure!(int(&p["depth"])? == depth as i64, "wrong fdelta depth");
+            fdelta::decode(
+                body,
+                objects
+                    .get(identifier(&p["base"])?)
+                    .context("missing fdelta base")?,
+                int(&p["n"])? as usize,
+            )?
         }
         "delta" => {
             let base = window(&p["base"], objects)?;
@@ -382,6 +413,10 @@ pub fn encode_flac(samples: &[i32]) -> Result<Vec<u8>> {
 fn pack(header: Value, body: Vec<u8>) -> Result<Vec<u8>> {
     let header = serde_json::to_vec(&header)?;
     ensure!(header.len() <= MAX_HEADER, "record header too long");
+    ensure!(
+        8 + header.len() as u64 + body.len() as u64 <= u32::MAX as u64,
+        "record too large"
+    );
     let mut out = b"SRO1".to_vec();
     out.extend((header.len() as u32).to_le_bytes());
     out.extend(header);
@@ -467,7 +502,8 @@ pub fn encode(kind: &str, data: &[u8]) -> Result<Vec<u8>> {
     let (enc, p, body) = if kind == "pcm" {
         let bits = data[1];
         let words = data[10..].as_chunks::<4>().0;
-        let n = words.len();
+        let width = if bits == 64 { 8 } else { 4 };
+        let n = (data.len() - 10) / width;
         if data[0] == b'i' && bits <= 24 {
             let mut samples = Vec::with_capacity(n);
             for b in words {
@@ -475,15 +511,19 @@ pub fn encode(kind: &str, data: &[u8]) -> Result<Vec<u8>> {
             }
             ("flac", json!({"bits":bits,"n":n}), encode_flac(&samples)?)
         } else if data[0] == b'f'
+            && bits == 32
             && !words.is_empty()
             && let Some((s, samples)) = as_integers(words)
         {
             ("f32int", json!({"s":s,"n":n}), encode_flac(&samples)?)
         } else {
-            ensure!(n as u64 * 4 <= MAX_ZSTD, "PCM too large for planes");
-            let mut planes = Vec::with_capacity(n * 4);
-            for index in 0..4 {
-                planes.extend(words.iter().map(|b| b[index]));
+            ensure!(
+                n as u64 * width as u64 <= MAX_ZSTD,
+                "PCM too large for planes"
+            );
+            let mut planes = Vec::with_capacity(n * width);
+            for index in 0..width {
+                planes.extend(data[10..].chunks_exact(width).map(|b| b[index]));
             }
             (
                 "planes",

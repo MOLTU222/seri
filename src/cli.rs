@@ -18,7 +18,7 @@ macro_rules! commands {
 commands! {
     "init" => "[--bare] [path]", "--bare";
     "config" => "[--global] <section.key> [value]", "--global";
-    "add" => "[options] <path>...", "-A --all --block=seconds --carry=seconds --restart=blocks --effort=fast|max";
+    "add" => "[options] <path>...", "-A --all --renormalize --block=seconds --carry=seconds --restart=blocks --effort=fast|max";
     "rm" => "[-rf] [--cached] <path>...", "-f --force -r --cached";
     "mv" => "<source> <destination>", "";
     "status" => "[-s]", "-s --short";

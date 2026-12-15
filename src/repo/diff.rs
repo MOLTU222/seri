@@ -40,15 +40,21 @@ pub(super) fn run(dir: &Path, mut args: Vec<String>) -> Result<()> {
                 outln!("D\t{name}");
             }
         } else if let Some(e) = old {
-            if !clean(dir, name, e)? {
+            if let Some(staged) = right.get(name)
+                && staged != e
+                && clean(dir, name, staged)?
+            {
+                if equivalent(dir, Some(e), Some(staged))? {
+                    outln!("renormalized\t{name}");
+                } else {
+                    outln!("M\t{name}");
+                }
+            } else if !clean(dir, name, e)? {
                 outln!("M\t{name}");
                 if !stat
                     && e.kind == "audio"
-                    && let Some(detail) = audio::describe_work(
-                        dir,
-                        &json_object(dir, &e.id, "audio")?,
-                        &fs::read(path)?,
-                    )?
+                    && let Some(detail) =
+                        audio::describe_work(dir, &json_object(dir, &e.id, "audio")?, &path)?
                 {
                     outln!("  {detail}");
                 }
@@ -62,7 +68,15 @@ pub(super) fn run(dir: &Path, mut args: Vec<String>) -> Result<()> {
 pub(super) fn diff(dir: &Path, a: &Index, b: &Index, stat: bool) -> Result<()> {
     for name in a.keys().chain(b.keys()).collect::<BTreeSet<_>>() {
         let (old, new) = (a.get(name), b.get(name));
+        if new.is_some_and(|e| e.conflict) {
+            outln!("U\t{name}");
+            continue;
+        }
         if old == new {
+            continue;
+        }
+        if equivalent(dir, old, new)? {
+            outln!("renormalized\t{name}");
             continue;
         }
         let code = if old.is_none() {

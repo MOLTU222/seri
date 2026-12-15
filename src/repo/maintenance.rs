@@ -108,7 +108,7 @@ fn verify(dir: &Path, mut pending: Roots) -> Result<BTreeMap<String, String>> {
             let obj = codec::read(dir, &id).with_context(|| format!("failed to verify {id}"))?;
             pending.extend(object::typed_links(&obj)?);
             if obj.kind == "audio" {
-                audio::restore(dir, &object::parse(&obj.data)?)
+                audio::restore_to(dir, &object::parse(&obj.data)?, std::io::sink())
                     .with_context(|| format!("failed to verify audio {id}"))?;
             }
             seen.insert(id.clone(), obj.kind);
@@ -146,13 +146,17 @@ fn gc(dir: &Path, now: bool) -> Result<()> {
     let live = verify(dir, pending)?;
     // An unrecognized local extension must never be silently discarded.
     // Check the whole sweep set before removing even its first dependency.
-    for id in ids.iter().filter(|id| !live.contains_key(*id)) {
-        codec::dependencies(&fs::read(object::path(dir, id))?)
-            .with_context(|| format!("cannot prune object {id}"))?;
-    }
+    verify(
+        dir,
+        ids.iter()
+            .filter(|id| !live.contains_key(*id))
+            .map(|id| (id.clone(), String::new()))
+            .collect(),
+    )?;
     let mut pruned = 0;
     for id in ids {
         if !live.contains_key(&id) {
+            recovery::metadata(dir, &object::path(dir, &id))?;
             fs::remove_file(object::path(dir, &id))?;
             pruned += 1;
         }

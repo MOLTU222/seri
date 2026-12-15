@@ -176,12 +176,13 @@ fn pcm(data: &[u8]) -> Result<()> {
     ensure!(data.len() >= 10, "short pcm");
     let n = u64::from_le_bytes(data[2..10].try_into()?);
     ensure!(
-        n <= i32::MAX as u64 && (data.len() - 10) as u64 == 4 * n,
+        n <= i32::MAX as u64
+            && (data.len() - 10) as u64 == if data[1] == 64 { 8 * n } else { 4 * n },
         "invalid pcm length"
     );
     let bits = data[1];
     match (data[0], bits) {
-        (b'f', 32) | (b'i', 32) => Ok(()),
+        (b'f', 32 | 64) | (b'i', 32) => Ok(()),
         (b'i', 1..=31) => {
             let lim = 1_i32 << (bits - 1);
             for s in samples(data) {
@@ -189,7 +190,7 @@ fn pcm(data: &[u8]) -> Result<()> {
             }
             Ok(())
         }
-        _ => bail!("invalid pcm format"),
+        _ => bail!("unknown pcm format {:?}/{bits}", data[0]),
     }
 }
 pub(crate) fn samples(data: &[u8]) -> impl Iterator<Item = i32> + '_ {
@@ -224,7 +225,8 @@ pub fn validate(kind: &str, data: &[u8]) -> Result<()> {
                 ensure!(
                     matches!(string(&e["kind"])?, "tree" | "blob" | "audio")
                         && e["exec"].is_boolean(),
-                    "invalid tree entry"
+                    "invalid tree entry kind or mode: {}",
+                    e["kind"]
                 );
                 check_id(&e["id"])?;
                 prev = name;
@@ -396,6 +398,11 @@ fn candidate(
         return Ok(None);
     }
     match kind {
+        "pcm"
+            if data.starts_with(&[b'f', 32]) && old.data[..10] == data[..10] && data.len() > 10 =>
+        {
+            codec::fdelta::encode(base, &old, data, policy.try_gain)
+        }
         "blob" => Ok(Some(codec::encode_bindelta(base, &old.data, data)?)),
         "pcm"
             if data.len() > 10

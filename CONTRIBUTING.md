@@ -6,7 +6,7 @@ Thanks for helping improve seri.
 
 1. **The format is a promise.** Changes must not break reading of existing
    repositories. A new encoding or diff model gets a new number; existing
-   numbers never change meaning (see SPEC.md, "互換性の約束").
+   numbers never change meaning (see the compatibility section of SPEC.md).
 2. **Bit-exact or nothing.** Every new model must round-trip exactly and be
    defined in integer arithmetic so that all implementations agree.
 3. **Spec first.** A format change needs: a SPEC.md change, new `good` and

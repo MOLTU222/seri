@@ -131,6 +131,7 @@ pub(super) fn show(dir: &Path, short: bool) -> Result<()> {
             (_, None) => ('D', "deleted:"),
             (None, _) if sources.contains_key(name) => ('R', "renamed:"),
             (None, _) => ('A', "new file:"),
+            (Some(a), Some(b)) if equivalent(dir, Some(a), Some(b))? => ('N', "renormalized:"),
             _ => ('M', "modified:"),
         };
         let (y, work_label) = if let Some(e) = entry

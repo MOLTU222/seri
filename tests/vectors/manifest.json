@@ -323,6 +323,132 @@
     7
    ],
    "note": "hand-made: model 7 at the 24-bit edge (x = -2^23, coefficients of exactly 2^30)"
+  },
+  {
+   "id": "6a442d734b620830560f7e86ab954e932201d43299e5cee2d6bd8b52cf252b84",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "float64 keyframe (planes, 8 planes) with -0, inf, NaN payloads, subnormals"
+  },
+  {
+   "id": "afd02d4fe26d6a99833e22378f9d8081b36e5792982ad592b1bc5c9fadfaa9c0",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "float32 base for fdelta (planes) with -0, +-inf, NaN payload, subnormals, 2^-24"
+  },
+  {
+   "id": "add9e11711ec8170a9ce4dc962b73fb5f7e07a1a4361c8530c1166cb2d8b5ca5",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta encoder: -3 dB on samples 3000-6000"
+  },
+  {
+   "id": "af0245f8224207bd2c4c68e54805024d9de8fd2b0fbcf21f3f741a92ccbcfef4",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta encoder: linear fade out (gain ramp)"
+  },
+  {
+   "id": "22b0d244a57ba517240ae40b6afdf0704ad62a7c923a44e29c7c9fa212be464a",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta encoder: tanh saturation (split: integer layer diff + ranks)"
+  },
+  {
+   "id": "e2e871618fc89b88f44eb525b18a706d00aa3df4df346cb9d92adbc412069b65",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta: hand-made: same, gain with exceptions at both ends, literal, split"
+  },
+  {
+   "id": "f658ec82dcc13dbcd79339727b4ec5be2b036adae0f24011e6780eb2e2b5de7b",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta: hand-made: gain -0.0 (keeps signs: x * -0 = -0 or +0), compressed body"
+  },
+  {
+   "id": "537ab8655040068bacb26e776cecd439423157b8f1f159f592a6a9ff30aac70f",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "float32 base of 1.0"
+  },
+  {
+   "id": "71de1d280771fad983a87a8915042c63b26ff9fd64a51f0489591cac4e493e49",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta: hand-made: ramp g0 = 1, dg = -1/3: at n = 3 the rule gives exactly 0 (an FMA would give 0x24800000)"
+  },
+  {
+   "id": "f5e6bd58e043ed3486efb1d82683619f4648fdb83bd9d5a71e0418065fc83f34",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "float32 base 1 + 2^-23 (for the double rounding case)"
+  },
+  {
+   "id": "4342a1c374407127f10f754bc7f8f180bd7aef6173f1c2e09bafc53d94c3f97a",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta: hand-made: double rounding RN64 then RN32 (1+2^-23) * 0x3fefffffe0000040 = 0x3f800000"
+  },
+  {
+   "id": "a08a2ec68c8a5bd2eed99a5de64c8cd74a8def3cfa79560feaccd4c51501079e",
+   "type": "pcm",
+   "enc": "planes",
+   "models": [],
+   "note": "float32 base of zeros"
+  },
+  {
+   "id": "abfa54e6e3de977bce709f91cb98fefe4d1adc00ea021da6068f7941f7c755d7",
+   "type": "pcm",
+   "enc": "fdelta",
+   "models": [],
+   "note": "fdelta: hand-made: split ranks at I = 0 (+0, -0, 2^-24, NaN) and at the ends (+-inf)"
+  },
+  {
+   "id": "36eda8fc0368933339f13715ccee367c3545db08f5e4ae4bad0879166edf60d2",
+   "type": "audio",
+   "enc": "raw",
+   "models": [],
+   "note": "audio object of kind rf64"
+  },
+  {
+   "id": "43181504c599b74e6da0d1c1a0923e67735f987386d135399aa9ec7c1a78d3c2",
+   "type": "audio",
+   "enc": "raw",
+   "models": [],
+   "note": "audio object of kind bw64"
+  },
+  {
+   "id": "c1ab36e0eb8e435c5d1bab58177825846653e6886569d6181e0d43fb75a546e1",
+   "type": "audio",
+   "enc": "raw",
+   "models": [],
+   "note": "audio object of kind w64"
+  },
+  {
+   "id": "9f186465d0210571696208030d0e7cbc5cb54c6037bf453bacf195e69204d5b9",
+   "type": "audio",
+   "enc": "raw",
+   "models": [],
+   "note": "audio object of kind aifc-le"
+  },
+  {
+   "id": "24c2e7dd8c9e7a484e375a8f528f2ad4a65e0b142a49d03f1e40a6aae877c0f7",
+   "type": "audio",
+   "enc": "raw",
+   "models": [],
+   "note": "audio object of kind caf"
   }
  ],
  "bad": [
@@ -434,6 +560,96 @@
   {
    "id": "7707187286e6610c2446b2ac46dcabab5dc71111661af5c1abaf55a75bcbd2de",
    "why": "commit sig that is null",
+   "level": "object"
+  },
+  {
+   "id": "bbf5cb2252f19e480048172bbc715be67592554043dca443d717fa0dd31be04f",
+   "why": "fdelta: segments do not add up to the block length"
+  },
+  {
+   "id": "1b8649d8f76dd1c742dddafac6f104adc2ce2c21d08ef7ee81f864edba89492a",
+   "why": "fdelta: segment of length 0"
+  },
+  {
+   "id": "392f80a6ef5ac6ea4eb95c262213e7bfdad17bcbac690645dd703b11c38514d0",
+   "why": "fdelta: unknown segment mode"
+  },
+  {
+   "id": "70f9663d57676312866f7680a7b27df8fc9e90bd7fda16ffceb677d4509abd0f",
+   "why": "fdelta: same segment carrying data"
+  },
+  {
+   "id": "2c37874eeaaa224375f3dbb77e8f4a136a1eb212fe015e4a2bc83a85eca3ea01",
+   "why": "fdelta: extra bytes after the segments"
+  },
+  {
+   "id": "71b0807d16a44148940800f036ce02aa7b5c04abcd21ac27f0f8b594c5de34c4",
+   "why": "fdelta: non-finite gain parameter"
+  },
+  {
+   "id": "78efe751dd593651e382e7cf573edb94e1d0a22b776113a0f4c1720734584cf1",
+   "why": "fdelta: exception gap not in the shortest form"
+  },
+  {
+   "id": "2045d40663064871711179cdf6564ac56b59810f2fbe5de24b8078ed87bb6a60",
+   "why": "fdelta: exception position past the segment"
+  },
+  {
+   "id": "352bd91e0681e8dfaee20660387921ec1ad4c182d4cf88eda48285cb26e98ffe",
+   "why": "fdelta: exception words do not match the count"
+  },
+  {
+   "id": "87c928c27c3165b0de81811d2a17cf80b53483e5446b0b841fbfba14f0efec45",
+   "why": "fdelta: non-finite prediction (inf base) not listed as an exception"
+  },
+  {
+   "id": "939a5faf95047146066ac76ee8a4f968e86ff71e54f51a32b2944223032658c4",
+   "why": "fdelta: non-zero padding after the ranks"
+  },
+  {
+   "id": "8029d2ffcc8e489b62fb62a9e028429162e17c5d03965ce0da67af4c69452dd9",
+   "why": "fdelta: base is an integer block"
+  },
+  {
+   "id": "bdf94c12e1e53ede0f3a65f30594feb26aa55f73044a946e80e667ee4ad962a5",
+   "why": "fdelta: on a float64 base"
+  },
+  {
+   "id": "06a092952010601147393f31357700df1223f5ad62a29315dcce95a6e076607e",
+   "why": "fdelta: an unknown parameter"
+  },
+  {
+   "id": "b6667daafc974b42592db4a5e1e0ef4646ed715fc443ce0fef76ab86df5d0405",
+   "why": "pcm of an unknown sample type (u)",
+   "level": "object"
+  },
+  {
+   "id": "2232cfd7795715e597a00d298d8eaeee9a797ba9888d49001cd55fea98fea014",
+   "why": "float planes with bits 16"
+  },
+  {
+   "id": "0f1d1a153bde0a1cf460d9612e9fce9a5aea49a4242704e944266f9adb58aef1",
+   "why": "object of the reserved type array",
+   "level": "object"
+  },
+  {
+   "id": "03e8adbd65d956a3b157d27f5aa228a1c0524b950517e13537050ab0c9194903",
+   "why": "tree entry of the reserved kind array",
+   "level": "object"
+  },
+  {
+   "id": "c94143d43529c8f268c5558ff8275e1b8cf8b3ac1335a178c1a19bab996d1e38",
+   "why": "audio caf without order",
+   "level": "object"
+  },
+  {
+   "id": "cdefddeb91baa3ecdf1af5480c0e0e239f403b7aa9b759e6ab8f1a94d2bd9aa3",
+   "why": "audio of an unknown format kind",
+   "level": "object"
+  },
+  {
+   "id": "3c3737ca07b20b08a17914b5c5901241b38b30de944101bdef838750b32243f0",
+   "why": "audio float with bits 16",
    "level": "object"
   },
   {

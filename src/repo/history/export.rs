@@ -64,9 +64,9 @@ fn destination(dir: &Path, file: &str, bare: bool) -> Result<PathBuf> {
             .replace('\\', "/")
             .nfc()
             .collect();
+        let insensitive = folds_case(dir)?;
         let tracked = |name: &String| {
-            name == &path
-                || (cfg!(any(windows, target_os = "macos")) && name.eq_ignore_ascii_case(&path))
+            name == &path || (insensitive && name.to_lowercase() == path.to_lowercase())
         };
         ensure!(
             !index(dir)?.keys().any(tracked) && !head(dir)?.keys().any(tracked),
@@ -76,12 +76,12 @@ fn destination(dir: &Path, file: &str, bare: bool) -> Result<PathBuf> {
     Ok(target)
 }
 
-fn save_new(target: &Path, bytes: &[u8]) -> Result<()> {
+fn save_new(target: &Path, dir: &Path, entry: &Entry) -> Result<()> {
     let parent = target.parent().context("invalid output directory")?;
     let mut temp = tempfile::Builder::new()
         .suffix(".tmp")
         .tempfile_in(parent)?;
-    temp.write_all(bytes)?;
+    let sum = entry.write_to(dir, &mut temp)?;
     temp.as_file().sync_all()?;
     temp.rewind()?;
     let mut hash = Sha256::new();
@@ -89,7 +89,7 @@ fn save_new(target: &Path, bytes: &[u8]) -> Result<()> {
     // Entry::bytes already verified the original hash or the decoded FLAC
     // samples. Check the file on disk against those verified export bytes.
     ensure!(
-        hash.finalize() == Sha256::digest(bytes),
+        hex::encode(hash.finalize()) == sum,
         "export checksum mismatch"
     );
     temp.persist_noclobber(target)
@@ -130,11 +130,23 @@ pub(super) fn run(dir: &Path, spec: &str, output: Option<&str>) -> Result<()> {
     };
     let entry = lookup_file(dir, &id, &name)?
         .with_context(|| format!("path '{path}' does not exist in '{rev}'"))?;
-    let data = entry.bytes(dir)?;
+
     if let Some(file) = output {
-        save_new(&destination(dir, file, bare)?, &data)
+        save_new(&destination(dir, file, bare)?, dir, &entry)
     } else {
         let mut stdout = io::stdout().lock();
+        if entry.kind == "audio" {
+            ensure!(
+                !stdout.is_terminal(),
+                "refusing to write audio to a terminal. Use -o <file> to save it."
+            );
+            let mut verified = tempfile::tempfile()?;
+            entry.write_to(dir, &mut verified)?;
+            verified.rewind()?;
+            crate::output(io::copy(&mut verified, &mut stdout).map(drop))?;
+            return crate::output(stdout.flush());
+        }
+        let data = entry.bytes(dir)?;
         ensure!(
             !stdout.is_terminal() || !is_audio(&entry, &data),
             "refusing to write audio to a terminal. Use -o <file> to save it."

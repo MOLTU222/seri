@@ -20,6 +20,8 @@ import tempfile
 import time
 import unicodedata
 
+import numpy as np
+
 from . import audio as A
 from . import engine as E
 from . import formats as F
@@ -166,11 +168,7 @@ class Repo:
         open(os.path.join(g, 'HEAD'), 'w', newline='\n').write('ref: refs/heads/main\n')
         write_config(os.path.join(g, 'config'), {'format': FORMAT, 'bare': bare,
                                                  'extensions': {'objectformat': 'sha256'}})
-        if not bare:
-            ign = os.path.join(root, '.seriignore')
-            if not os.path.exists(ign):
-                open(ign, 'w', encoding='utf-8').write(IGNORE_INIT)
-        return Repo(root)
+        return Repo(root)                               # no .seriignore is written (built-in defaults)
 
     @staticmethod
     def find(start='.'):
@@ -379,7 +377,8 @@ class Repo:
 
     def ignored(self, path, is_dir=False):
         res = False
-        for r in self._rules('.seriignore'):
+        defaults = [l for l in IGNORE_INIT.splitlines() if l and not l.startswith('#')]
+        for r in defaults + self._rules('.seriignore'):
             neg = r.startswith('!')
             pat = r[1:] if neg else r
             dir_only = pat.endswith('/')
@@ -447,6 +446,68 @@ class Repo:
             return True
         return F._file_sha(p) != e['sha256']
 
+    # ------------------------------------------------------- content equality (spec B.6 「内容の同一性」)
+    def content_key(self, e):
+        """(contract, value) of what a tree/index entry gives back when restored:
+        ('bytes', (size, sha256 of the file bytes)) or ('samples', sha256 of the canonical PCM).
+        Values come from decoding (cached per id in this process), never from a declared hash alone."""
+        cache = self.__dict__.setdefault('_ckeys', {})
+        k = (e['kind'], e['id'])
+        if k in cache:
+            return cache[k]
+        if e['kind'] == 'blob':
+            data = self.store.read(e['id'])[1]
+            v = ('bytes', (len(data), F.sha256(data)))
+        elif e['kind'] == 'audio':
+            a = self.obj(e['id'], 'audio')
+            if a['file']['exact'] == 'bytes':
+                import tempfile
+                fd, tmp = tempfile.mkstemp(dir=self.gitdir)
+                os.close(fd)
+                try:
+                    sha = A.write_file(self.store, a, tmp)
+                    size = os.path.getsize(tmp)
+                finally:
+                    os.remove(tmp)
+                if sha != a['file']['sha256'] or size != a['file']['size']:
+                    raise RepoError(f'{e["id"][:10]}: restored file does not match its record')
+                v = ('bytes', (size, sha))
+            else:
+                import hashlib
+                f = a['format']
+                h = hashlib.sha256(f"{f['rate']} {f['sample']} {f['bits']} {f['channels']} {a['frames']}\0".encode())
+                for chans in A.iter_blocks(self.store, a):
+                    inter = np.stack([np.asarray(c, np.int64) for c in chans], 1)
+                    h.update(inter.astype('<i8').tobytes())
+                v = ('samples', h.hexdigest())
+        else:
+            raise RepoError(f'cannot compare an entry of unknown kind {e["kind"]!r}')
+        cache[k] = v
+        return v
+
+    def same_content(self, a, b):
+        """True if two entries (or None) restore to the same thing under the same contract.
+        Same kind and id is always the same; bytes and samples are never compared with each other."""
+        if a is None or b is None:
+            return a is None and b is None
+        if a['kind'] == b['kind'] and a['id'] == b['id']:
+            return True
+        return self.content_key(a) == self.content_key(b)
+
+    def change_of(self, old, new):
+        """None (no change), 'renormalized' (same content, other representation), or a real change."""
+        if old is None and new is None:
+            return None
+        if old is None:
+            return 'new file'
+        if new is None:
+            return 'deleted'
+        if self.same_content(old, new):
+            if bool(old.get('exec')) != bool(new.get('exec')):
+                return 'mode changed'
+            return None if (old['kind'], old['id']) == (new['kind'], new['id']) else 'renormalized'
+        return 'modified'
+
     # ------------------------------------------------------------ add
     def _refs_for(self, rel, base_files, idx):
         """Stored audio objects to try as delta bases for a new version of rel."""
@@ -472,7 +533,7 @@ class Repo:
                     break
         return refs[:2]
 
-    def add(self, paths, log=print, **opts):
+    def add(self, paths, log=print, renormalize=False, **opts):
         cfg = dict(self.config)
         cfg.update({k: v for k, v in opts.items() if v is not None})
         E.SETTINGS['effort'] = cfg['effort']
@@ -501,19 +562,34 @@ class Repo:
                 continue
             for part in r.split('/'):
                 check_name(part)
-            if r in idx and not self.file_changed(r, idx[r]):
-                continue
-            idx[r] = self._add_file(r, base_files, idx, cfg, log)
+            if r in idx and not self.file_changed(r, idx[r]) and not renormalize:
+                continue                                # same content: keep how it is stored now
+            new = self._add_file(r, base_files, idx, cfg, log)
+            old = idx.get(r)
+            if old and not renormalize and old.get('id') != new['id'] and old['kind'] in ('blob', 'audio') \
+                    and self.same_content(old, new):
+                new = dict(new, kind=old['kind'], id=old['id'])   # e.g. only .seriattributes changed
+            idx[r] = new
             self.write_index(idx)
         self.write_index(idx)
 
     def _add_file(self, r, base_files, idx, cfg, log):
         p = self.abspath(r)
         st = self._stat(r)
+        try:
+            return self._add_file_inner(r, p, st, base_files, idx, cfg, log)
+        finally:
+            st2 = self._stat(r) if os.path.exists(p) else None
+            if st2 is None or st2['size'] != st['size'] or st2['mtime_ns'] != st['mtime_ns']:
+                raise RepoError(f'{r}: the file changed while it was being read (is it still being written?); '
+                                'not recorded')
+
+    def _add_file_inner(self, r, p, st, base_files, idx, cfg, log):
         at = self.attrs(r)
         src = None
         if at.get('audio', True):
-            src = F.Source(p, exact_bytes=at.get('exact-bytes', False))
+            # FLAC is kept byte for byte (a blob) unless .seriattributes asks for 'samples' (spec B.10.6)
+            src = F.Source(p, exact_bytes=at.get('exact-bytes', False) or not at.get('samples', False))
             if not src.has_samples:
                 src = None
         if src is None:
@@ -569,8 +645,10 @@ class Repo:
                 staged.append(('deleted', p))
             elif i and not h:
                 staged.append(('new file', p))
-            elif h['id'] != i['id'] or h['exec'] != i['exec']:
-                staged.append(('modified', p))
+            else:
+                c = self.change_of(h, i)
+                if c:
+                    staged.append((c, p))
         for p, e in sorted(idx.items()):
             if not os.path.exists(self.abspath(p)):
                 unstaged.append(('deleted', p))
@@ -821,19 +899,26 @@ class Repo:
                 base = self.merge_base(head, o)
                 sides_all.append((name, self.commit_files(base), self.commit_files(o)))
             paths = set(cur).union(*[set(bf) | set(of) for _, bf, of in sides_all])
-            sid = lambda e: e and (e['id'], e['kind'])
+            # spec B.6: a side that only re-stored the same content (blob <-> audio, other block lengths)
+            # did not change it. Equal content on both sides is not a conflict; exec counts as a change.
+            real = lambda b, t: self.change_of(b, t) not in (None, 'renormalized')
             for p in sorted(paths):
                 changed = {}
                 ours_changed = False
                 for name, bf, of in sides_all:
                     b, t = bf.get(p), of.get(p)
-                    if sid(t) != sid(b) and sid(t) != sid(cur.get(p)):
+                    if real(b, t) and not (self.same_content(t, cur.get(p)) and
+                                           bool((t or {}).get('exec')) == bool((cur.get(p) or {}).get('exec'))):
                         changed[name] = (b, t)
-                    if sid(cur.get(p)) != sid(b):
+                    if real(b, cur.get(p)):
                         ours_changed = True
                 if not changed:
                     continue
-                versions = {sid(t) for _, t in changed.values()}
+                versions = []
+                for _, t in changed.values():
+                    if not any(self.same_content(t, v) and bool((t or {}).get('exec')) == bool((v or {}).get('exec'))
+                               for v in versions):
+                        versions.append(t)
                 if not ours_changed and len(versions) == 1:
                     t = next(iter(changed.values()))[1]
                     if t:
@@ -1010,8 +1095,23 @@ class Repo:
     def gc(self, log=print, prune_days=None):
         prune_days = self.config['gc.pruneExpireDays'] if prune_days is None else prune_days
         live = self.reachable()
-        for oid in live:                                         # check everything that stays before deleting
-            self.store.read(oid)
+        unknown = []
+        for oid in self.store.ids():                             # spec B.7: understand everything first
+            try:
+                h, _ = self.store.header(oid)
+                t, c = self.store.read(oid)
+                if t not in ('blob', 'pcm', 'audio', 'tree', 'commit', 'tag'):
+                    raise ObjectError(f'unknown object type {t!r}')
+                if t == 'audio':
+                    A.check_audio(json.loads(c))
+                elif t != 'blob':
+                    check(t, c)
+            except (StorageError, ObjectError, ValueError) as e:
+                unknown.append(f'{oid[:10]} ({e})')
+        if unknown:
+            raise RepoError('gc stopped before deleting anything: these objects cannot be read by this seri '
+                            '(a newer seri may be needed): ' + ', '.join(unknown[:10]) +
+                            (f' and {len(unknown) - 10} more' if len(unknown) > 10 else ''))
         cutoff = time.time() - prune_days * 86400
         removed = freed = 0
         for oid in list(self.store.ids()):

@@ -75,6 +75,292 @@ def pcm_content(kind, bits, x):
     return kind.encode() + bytes([bits]) + struct.pack('<Q', len(x)) + body
 
 
+# ------------------------------------------------ B.5 float: exact integer arithmetic (no floats)
+F32 = (23, 8, 127)                                   # fraction bits, exponent bits, bias
+F64 = (52, 11, 1023)
+
+
+def unpack_fp(bits, fmt):
+    """(kind, sign, M, E): kind 'num' for finite (value = (-1)^sign * M * 2^E), 'inf', 'nan'."""
+    q, ew, bias = fmt
+    sign = bits >> (q + ew)
+    e = (bits >> q) & ((1 << ew) - 1)
+    frac = bits & ((1 << q) - 1)
+    if e == (1 << ew) - 1:
+        return ('nan' if frac else 'inf'), sign, 0, 0
+    if e == 0:
+        return 'num', sign, frac, 1 - bias - q
+    return 'num', sign, frac | (1 << q), e - bias - q
+
+
+def round_fp(sign, M, E, fmt):
+    """Bits of RN-even((-1)^sign * M * 2^E) in fmt; overflow gives infinity."""
+    q, ew, bias = fmt
+    if M == 0:
+        return sign << (q + ew)
+    lead = E + M.bit_length() - 1
+    quantum = max(lead, 1 - bias) - q                  # subnormals share the smallest quantum
+    r = quantum - E
+    if r <= 0:
+        Q = M << -r
+    else:
+        Q, rest, half = M >> r, M & ((1 << r) - 1), 1 << (r - 1)
+        if rest > half or (rest == half and Q & 1):
+            Q += 1
+    if Q >> (q + 1):                                   # rounding carried into a new binade
+        Q >>= 1
+        quantum += 1
+    if Q < 1 << q:
+        biased, frac = 0, Q
+    else:
+        biased, frac = quantum + q + bias, Q - (1 << q)
+    if biased >= (1 << ew) - 1:
+        return (sign << (q + ew)) | (((1 << ew) - 1) << q)
+    return (sign << (q + ew)) | (biased << q) | frac
+
+
+def fmul(a, b):
+    """exact product of two unpacked numbers -> (sign, M, E)"""
+    return a[1] ^ b[1], a[2] * b[2], a[3] + b[3]
+
+
+def fadd(a, b):
+    """exact sum of two finite numbers -> (sign, M, E); exact cancellation gives +0, -0 + -0 gives -0"""
+    (sa, ma, ea), (sb, mb, eb) = a, b
+    e = min(ea, eb)
+    va = (-1 if sa else 1) * (ma << (ea - e))
+    vb = (-1 if sb else 1) * (mb << (eb - e))
+    v = va + vb
+    if v == 0:
+        return (1 if sa and sb else 0), 0, 0
+    return (1 if v < 0 else 0), abs(v), e
+
+
+def num(t):
+    return t[1], t[2], t[3]
+
+
+def gain_rule(base_bits, n, g0, dg):
+    """B.5 gain: returns predicted binary32 bits, or None where the prediction is not defined."""
+    b = unpack_fp(base_bits, F32)
+    if b[0] != 'num':
+        return None
+    G0 = unpack_fp(g0, F64)
+    if dg & ((1 << 63) - 1) == 0:
+        g = g0
+    else:
+        DG = unpack_fp(dg, F64)
+        t = round_fp(*fmul(('num', 0, n, 0), DG), F64)
+        T = unpack_fp(t, F64)
+        if T[0] != 'num':
+            return None
+        g = round_fp(*fadd(num(G0), num(T)), F64)
+    G = unpack_fp(g, F64)
+    if G[0] != 'num':
+        return None
+    p = round_fp(*fmul(b, G), F64)
+    P_ = unpack_fp(p, F64)
+    if P_[0] != 'num':
+        return None
+    out = round_fp(*num(P_), F32)
+    if unpack_fp(out, F32)[0] != 'num':
+        return None
+    return out
+
+
+def ilayer1(bits):
+    """B.5 integer layer: RN-even(x * 2^23) clipped to 24 bits; NaN -> 0, +-inf -> the ends."""
+    k, s_, M, E = unpack_fp(bits, F32)
+    if k == 'nan':
+        return 0
+    if k == 'inf':
+        return LO if s_ else HI
+    E += 23
+    if E >= 0:
+        v = M << E
+    else:
+        r = -E
+        v, rest, half = M >> r, M & ((1 << r) - 1), 1 << (r - 1)
+        if rest > half or (rest == half and v & 1):
+            v += 1
+    v = -v if s_ else v
+    return max(LO, min(HI, v))
+
+
+def f32bits_exact(m, e):
+    return round_fp(0, m, e, F32)                       # exact for the values used here
+
+
+def cand(i):
+    """(lo, hi) magnitude bits of the candidates of I = i (i != 0), B.5"""
+    k = abs(i)
+    lo = f32bits_exact(2 * k - 1, -24) + (k & 1)
+    hi = 0x7F800000 if k in (1 << 23, HI) else f32bits_exact(2 * k + 1, -24) - (k & 1)
+    return lo, hi
+
+
+ZG = 0x34000000
+
+
+def width(i):
+    if i == 0:
+        return 2 * ZG
+    lo, hi = cand(i)
+    return hi - lo + 1
+
+
+def from_rank(r, i):
+    if i == 0:
+        neg, r = divmod(r, ZG)
+        mag = r if r <= 0x33800000 else 0x7F800001 + (r - 0x33800001)
+        return (neg << 31) | mag
+    lo, hi = cand(i)
+    if r > hi - lo:
+        raise Refused('rank out of range')
+    return (0x80000000 if i < 0 else 0) | (lo + r)
+
+
+def read_ranks(data, ints):
+    pos, out = 0, []
+
+    def bitsget(nb):
+        nonlocal pos
+        v = 0
+        for _ in range(nb):
+            if pos >> 3 >= len(data):
+                raise Refused('ranks truncated')
+            v = (v << 1) | ((data[pos >> 3] >> (7 - (pos & 7))) & 1)
+            pos += 1
+        return v
+    for i in ints:
+        W = width(i)
+        r = 0
+        if W > 1:
+            b = W.bit_length() - 1
+            cut = (1 << (b + 1)) - W
+            r = bitsget(b)
+            if r >= cut:
+                r = ((r << 1) | bitsget(1)) - cut
+        u = from_rank(r, i)
+        if ilayer1(u) != i:
+            raise Refused('rank gives another I')
+        out.append(u)
+    if (pos + 7) >> 3 != len(data) or (pos & 7 and data[-1] & ((1 << (8 - (pos & 7))) - 1)):
+        raise Refused('rank padding')
+    return out
+
+
+def uleb(b, p, end):
+    v = 0
+    for k in range(5):
+        if p >= end:
+            raise Refused('gap truncated')
+        c = b[p]
+        p += 1
+        v |= (c & 0x7F) << (7 * k)
+        if not c & 0x80:
+            if k and c == 0:
+                raise Refused('gap not shortest')
+            return v, p
+    raise Refused('gap too long')
+
+
+def fdelta(base, blob, depth):
+    """B.3/B.5 fdelta: base is a list of binary32 bit patterns."""
+    if blob[:4] != b'SFD1' or len(blob) < 9:
+        raise Refused('fdelta magic')
+    flags, dlen = struct.unpack('<BI', blob[4:9])
+    if flags == 0:
+        body = blob[9:]
+    elif flags == 1:
+        body = zd(blob[9:])
+    else:
+        raise Refused('fdelta flags')
+    if len(body) != dlen or len(body) < 4:
+        raise Refused('fdelta length')
+    N = len(base)
+    count = struct.unpack('<I', body[:4])[0]
+    if not 1 <= count <= min(N, 65536):
+        raise Refused('segment count')
+    out, p = [], 4
+    for _ in range(count):
+        if p + 9 > len(body):
+            raise Refused('segment header')
+        mode, ln, plen = struct.unpack('<BII', body[p:p + 9])
+        p += 9
+        end = p + plen
+        s0 = len(out)
+        if ln < 1 or s0 + ln > N or end > len(body):
+            raise Refused('segment range')
+        bs = base[s0:s0 + ln]
+        if mode == 0:
+            if plen:
+                raise Refused('same with data')
+            out += bs
+        elif mode == 3:
+            if plen != 4 * ln:
+                raise Refused('literal length')
+            out += list(struct.unpack(f'<{ln}I', body[p:end]))
+        elif mode == 1:
+            if plen < 20:
+                raise Refused('gain length')
+            g0, dg, ne = struct.unpack('<QQI', body[p:p + 20])
+            for v in (g0, dg):
+                if (v >> 52) & 0x7FF == 0x7FF:
+                    raise Refused('non-finite gain')
+            q, prev, idx = p + 20, -1, []
+            for _ in range(ne):
+                gap, q = uleb(body, q, end)
+                prev += 1 + gap
+                if prev >= ln:
+                    raise Refused('exception position')
+                idx.append(prev)
+            if end - q != 4 * ne:
+                raise Refused('exception words')
+            words = dict(zip(idx, struct.unpack(f'<{ne}I', body[q:end])))
+            for n_ in range(ln):
+                if n_ in words:
+                    out.append(words[n_])
+                else:
+                    v = gain_rule(bs[n_], n_, g0, dg)
+                    if v is None:
+                        raise Refused('undefined prediction outside the exceptions')
+                    out.append(v)
+        elif mode == 2:
+            if plen < 4:
+                raise Refused('split length')
+            il = struct.unpack('<I', body[p:p + 4])[0]
+            if 4 + il > plen:
+                raise Refused('split range')
+            R = np.array([ilayer1(v) for v in bs], np.int64)
+            ix = diff(R, body[p + 4:p + 4 + il], None)
+            if len(ix) != ln or (len(ix) and (ix.min() < LO or ix.max() > HI)):
+                raise Refused('split integers')
+            out += read_ranks(body[p + 4 + il:end], [int(v) for v in ix])
+        else:
+            raise Refused('segment mode')
+        p = end
+    if len(out) != N or p != len(body):
+        raise Refused('segments do not cover the block')
+    return out
+
+
+def pcm_check(c):
+    """B.1 pcm: i (1..32 bits, 4 bytes) or f (32 bits, 4 bytes / 64 bits, 8 bytes); nothing else."""
+    if len(c) < 10:
+        raise Refused('pcm short')
+    kind, bits, n = chr(c[0]), c[1], struct.unpack('<Q', c[2:10])[0]
+    if not ((kind == 'i' and 1 <= bits <= 32) or (kind == 'f' and bits in (32, 64))):
+        raise Refused('pcm type')
+    w = 8 if bits == 64 else 4
+    if len(c) != 10 + w * n:
+        raise Refused('pcm length')
+    if kind == 'i' and n:
+        x = np.frombuffer(c[10:], '<i4').astype(np.int64)
+        if x.min() < -(1 << (bits - 1)) or x.max() >= 1 << (bits - 1):
+            raise Refused('pcm range')
+
+
 def pcm_parse(c):
     kind, bits, n = chr(c[0]), c[1], struct.unpack('<Q', c[2:10])[0]
     return kind, bits, np.frombuffer(c[10:], '<i4' if kind == 'i' else '<u4').astype(np.int64)
@@ -106,11 +392,12 @@ def read(i, depth=0):
         c = pcm_content('i', prm['bits'], x)
     elif enc == 'planes':
         n = prm['n']
+        w = 8 if prm['bits'] == 64 else 4                # B.3: as many planes as bytes per sample
         u = zd(body)
-        if len(u) != 4 * n:
+        if len(u) != w * n:
             raise Refused('len')
         c = prm['kind'].encode() + bytes([prm['bits']]) + struct.pack('<Q', n) + \
-            np.frombuffer(u, np.uint8).reshape(4, n).T.copy().tobytes()
+            np.frombuffer(u, np.uint8).reshape(w, n).T.copy().tobytes()
     elif enc == 'f32int':
         k = flac(body)
         if len(k) != prm['n']:
@@ -130,14 +417,40 @@ def read(i, depth=0):
         if len(x) and (x.min() < -lim or x.max() >= lim):
             raise Refused('out of range')
         c = pcm_content('i', prm['bits'], x)
+    elif enc == 'fdelta':
+        if set(prm) != {'base', 'depth', 'n'} or h['deps'] != [prm['base']] or not 1 <= prm['depth'] <= 64:
+            raise Refused('fdelta parameters')
+        bt, bc = read(prm['base'], depth + 1)
+        if bt != 'pcm' or bc[0:2] != b'f\x20' or struct.unpack('<Q', bc[2:10])[0] != prm['n']:
+            raise Refused('fdelta base')
+        base = list(struct.unpack(f'<{prm["n"]}I', bc[10:]))
+        c = b'f\x20' + struct.pack('<Q', prm['n']) + struct.pack(f'<{prm["n"]}I', *fdelta(base, body, depth))
     else:
         raise Refused('enc')
+    if t not in ('blob', 'pcm', 'audio', 'tree', 'commit', 'tag'):
+        raise Refused('unknown object type')          # array, image, ... are reserved, not readable in v1.0
+    if t == 'pcm':
+        pcm_check(c)
     if oid(t, c) != i:
         raise Refused('id mismatch')
     if t in ('audio', 'tree', 'commit', 'tag'):
         obj = json.loads(c)
         if json.dumps(obj, sort_keys=True, separators=(',', ':'), ensure_ascii=False).encode() != c:
             raise Refused('JSON not canonical')
+        if t == 'tree':
+            for e in obj.get('entries', []):
+                if e.get('kind') not in ('blob', 'audio', 'tree'):
+                    raise Refused('tree entry kind')
+        if t == 'audio':                               # B.6: format kinds
+            f = obj.get('format', {})
+            kinds = ('wav', 'rf64', 'bw64', 'w64', 'aiff', 'aifc-le', 'caf', 'flac')
+            want = {'kind', 'sample', 'bits', 'channels', 'rate'}
+            if f.get('kind') != 'flac':
+                want |= {'prefix', 'payload'} | ({'order'} if f.get('kind') == 'caf' else set())
+            if f.get('kind') not in kinds or set(f) != want or (f.get('kind') == 'caf' and f['order'] not in ('le', 'be')):
+                raise Refused('audio format')
+            if not ((f['sample'] == 'i' and f['bits'] in (8, 16, 24, 32)) or (f['sample'] == 'f' and f['bits'] in (32, 64))):
+                raise Refused('audio sample type')
         if t == 'audio':                               # B.6: block lengths
             lens = obj.get('lens')
             if (not isinstance(lens, list) or len(lens) != len(obj.get('blocks', [])) or

@@ -389,6 +389,167 @@ def main():
         st.write_record(oid_, typ, 'raw', [], {}, _z.ZstdCompressor().compress(raw))
         bad.append({'id': oid_, 'why': why, 'level': 'object'})
 
+    # ---------------------------------------------------------------- update 8: float64, fdelta
+    from seri import flt as FL
+    from seri.storage import _int_diff
+    sp = np.array([0.0, -0.0, np.inf, -np.inf, 2.0 ** -1074, -2.0 ** -1022, 1.0, -1.5, 1e300], np.float64)
+    f64 = np.concatenate([sp, np.sin(np.arange(4000) * 0.013) * 0.7]).view(np.uint64).copy()
+    f64[3] = 0x7FF8000000000123                                      # NaN with a payload
+    f64[4] = 0xFFF0000000000001                                      # signalling NaN, negative
+    add_good(st.put_pcm(PCM('f', 64, f64))[0], 'float64 keyframe (planes, 8 planes) with -0, inf, NaN payloads, subnormals')
+
+    rngf = np.random.default_rng(21)
+    NF = 9000
+    tf = np.arange(NF)
+    fb = (np.sin(tf * 0.021) * 0.4 + rngf.standard_normal(NF) * 0.01).astype(np.float32)
+    fb[:12] = np.array([0.0, -0.0, np.inf, -np.inf, np.nan, 2.0 ** -149, -2.0 ** -149, 2.0 ** -24,
+                        -1.0, 1.0, 3.0, -3.0], np.float32)
+    fbu = fb.view(np.uint32).copy()
+    fbu[4] = 0xFFC00001                                              # negative NaN with a payload
+    fbid = st.put_pcm(PCM('f', 32, fbu))[0]
+    add_good(fbid, 'float32 base for fdelta (planes) with -0, +-inf, NaN payload, subnormals, 2^-24')
+
+    def put_fd(note, body, base_id=fbid, good_=True):
+        b_ = st.pcm(base_id)
+        x = FL.decode(body, b_.x, _int_diff)
+        oid = PCM('f', 32, x).id
+        st.write_record(oid, 'pcm', 'fdelta', [base_id], {'base': base_id, 'depth': 1 + st.depth(base_id), 'n': len(b_)}, body)
+        st.cache.clear()
+        add_good(oid, 'fdelta: ' + note)
+        return oid, x
+
+    def seg(mode, n, data=b''):
+        return _st.pack('<BII', mode, n, len(data)) + data
+
+    def gain_data(g0, dg, exc_pos, words):
+        gaps, prev = b'', -1
+        for e in exc_pos:
+            gaps += FL._uleb(e - prev - 1)
+            prev = e
+        return _st.pack('<QQI', g0, dg, len(exc_pos)) + gaps + np.asarray(words, '<u4').tobytes()
+
+    def f64b(v):
+        return int(np.array([v], np.float64).view(np.uint64)[0])
+
+    # encoder output: part gain, fade, saturation (split), unchanged
+    for note, y in (('encoder: -3 dB on samples 3000-6000', np.where((tf >= 3000) & (tf < 6000), fb * np.float32(10 ** (-3 / 20)), fb)),
+                    ('encoder: linear fade out (gain ramp)', (fb.astype(np.float64) * np.linspace(1, 0, NF)).astype(np.float32)),
+                    ('encoder: tanh saturation (split: integer layer diff + ranks)', np.tanh(fb * np.float32(2)).astype(np.float32))):
+        yu = y.astype(np.float32).view(np.uint32).copy()
+        yu[:12] = fbu[:12]                                             # keep the special values as they are
+        oid, _ = st.put_pcm(PCM('f', 32, yu), fbases=[('base', fbid)])[:2]
+        assert st.header(oid)[0]['enc'] == 'fdelta', note
+        add_good(oid, 'fdelta ' + note)
+    # hand-made: every mode, exceptions at the first and last position, -0 / subnormal gain
+    g_ = f64b(0.5)
+    exc = [0, 4, 8999 - 3000]
+    pred, _ok = FL.gain_predict(fbu[3000:9000], g_, 0)
+    words = [0x7FC00000, 0x80000000, 0x00000001]
+    put_fd('hand-made: same, gain with exceptions at both ends, literal, split',
+           FL.build([seg(0, 1000), seg(3, 1000, np.asarray(fbu[1000:2000] ^ 1, '<u4').tobytes()),
+                     FL.encode_segment(2, fbu[2000:3000], fbu[2000:3000], lambda ix, ib: E.encode_diff(ix, ib, {})[0]),
+                     seg(1, 6000, gain_data(g_, 0, exc, words))], compress=False))
+    put_fd('hand-made: gain -0.0 (keeps signs: x * -0 = -0 or +0), compressed body',
+           FL.build([seg(1, NF, gain_data(f64b(-0.0), 0, [2, 3, 4], [fbu[2], fbu[3], fbu[4]]))], compress=True))
+    ones = np.full(16, 0x3F800000, np.uint32)
+    onesid = st.put_pcm(PCM('f', 32, ones))[0]
+    add_good(onesid, 'float32 base of 1.0')
+    _, xr = put_fd('hand-made: ramp g0 = 1, dg = -1/3: at n = 3 the rule gives exactly 0 (an FMA would give 0x24800000)',
+                   FL.build([seg(1, 16, gain_data(f64b(1.0), 0xBFD5555555555555, [], []))], compress=False), base_id=onesid)
+    assert int(xr[3]) == 0
+    one = np.full(64, 0x3F800001, np.uint32)                           # 1 + 2^-23
+    oneid = st.put_pcm(PCM('f', 32, one))[0]
+    add_good(oneid, 'float32 base 1 + 2^-23 (for the double rounding case)')
+    _, xo = put_fd('hand-made: double rounding RN64 then RN32 (1+2^-23) * 0x3fefffffe0000040 = 0x3f800000',
+                   FL.build([seg(1, 64, gain_data(0x3FEFFFFFE0000040, 0, [], []))], compress=False), base_id=oneid)
+    assert int(xo[0]) == 0x3F800000
+    # split ranks at I = 0 (both zero signs, NaN) and at the clipped ends (+-inf)
+    zu = np.array([0x00000000, 0x80000000, 0x33800000, 0xB3800000, 0x7F800001, 0xFFFFFFFF, 0x7F800000, 0xFF800000,
+                   0x3F800000, 0xBF800000, 0x34000000], np.uint32)
+    zu = np.tile(zu, 200)
+    zbid = st.put_pcm(PCM('f', 32, np.zeros(len(zu), np.uint32)))[0]
+    add_good(zbid, 'float32 base of zeros')
+    put_fd('hand-made: split ranks at I = 0 (+0, -0, 2^-24, NaN) and at the ends (+-inf)',
+           FL.build([FL.encode_segment(2, zu, np.zeros(len(zu), np.uint32), lambda ix, ib: E.encode_diff(ix, ib, {})[0])],
+                    compress=False), base_id=zbid)
+
+    def bad_fd(why, body, base_id=fbid, as_if=None, params=None):
+        b_ = st.pcm(base_id)
+        oid = PCM('f', 32, as_if).id if as_if is not None else object_id('pcm', why.encode())
+        assert not st.has(oid), why
+        st.write_record(oid, 'pcm', 'fdelta', [base_id], params or {'base': base_id, 'depth': 1 + st.depth(base_id), 'n': len(b_)}, body)
+        bad.append({'id': oid, 'why': why})
+
+    lit = np.asarray(fbu, '<u4').tobytes()
+    flip = (fbu ^ 1).astype(np.uint32)
+    bad_fd('fdelta: segments do not add up to the block length', FL.build([seg(3, NF - 1, lit[:-4])], False), as_if=None)
+    var = lambda k: (fbu ^ k).astype(np.uint32)
+    vlit = lambda k: np.asarray(var(k), '<u4').tobytes()
+    bad_fd('fdelta: segment of length 0', FL.build([seg(0, 0), seg(3, NF, vlit(5))], False), as_if=var(5))
+    bad_fd('fdelta: unknown segment mode', FL.build([seg(9, NF, vlit(6))], False), as_if=var(6))
+    mixed = np.concatenate([fbu[:1000], var(7)[1000:]]).astype(np.uint32)
+    bad_fd('fdelta: same segment carrying data', FL.build([seg(0, 1000, b'\0'), seg(3, NF - 1000, vlit(7)[4000:])], False),
+           as_if=mixed)
+    _body = _st.pack('<I', 1) + seg(3, NF, vlit(9)) + b'\0'                # the extra byte is inside decoded_len
+    bad_fd('fdelta: extra bytes after the segments', b'SFD1' + _st.pack('<BI', 0, len(_body)) + _body, as_if=var(9))
+    bad_fd('fdelta: non-finite gain parameter', FL.build([seg(1, NF, gain_data(0x7FF0000000000000, 0, [], []))], False))
+    bad_fd('fdelta: exception gap not in the shortest form',
+           FL.build([seg(1, NF, _st.pack('<QQI', f64b(1.0), 0, 1) + b'\x80\x00' + _st.pack('<I', fbu[0]))], False))
+    bad_fd('fdelta: exception position past the segment',
+           FL.build([seg(1, 10, gain_data(f64b(1.0), 0, [], []) [:16] + _st.pack('<I', 1) + FL._uleb(10) + _st.pack('<I', 0)),
+                     seg(0, NF - 10)], False))
+    bad_fd('fdelta: exception words do not match the count',
+           FL.build([seg(1, NF, gain_data(f64b(1.0), 0, [2, 3, 4], [fbu[2], fbu[3]]))], False))
+    bad_fd('fdelta: non-finite prediction (inf base) not listed as an exception',
+           FL.build([seg(1, NF, gain_data(f64b(1.0), 0, [4], [fbu[4]]))], False))
+    srd = E.encode_diff(FL.ilayer(flip), FL.ilayer(fbu), {})[0]
+    ranks = FL.pack_ranks(flip, FL.ilayer(flip))
+    wr = FL.BitWriter()
+    ixf = FL.ilayer(flip)
+    for k_ in range(NF):
+        FL.put_rank(wr, FL._rank1(int(flip[k_]), int(ixf[k_])), FL.width_of(int(ixf[k_])))
+    assert wr.n, 'need padding bits for this vector'
+    ranks = bytearray(wr.done())
+    ranks[-1] |= 1
+    bad_fd('fdelta: non-zero padding after the ranks',
+           FL.build([seg(2, NF, _st.pack('<I', len(srd)) + srd + bytes(ranks))], False), as_if=flip)
+    bad_fd('fdelta: base is an integer block', FL.build([seg(0, n)], False), base_id=bid, as_if=None,
+           params={'base': bid, 'depth': 1 + st.depth(bid), 'n': n})
+    bad_fd('fdelta: on a float64 base', FL.build([seg(0, len(f64))], False), base_id=st.put_pcm(PCM('f', 64, f64))[0],
+           params=None)
+    bad_fd('fdelta: an unknown parameter', FL.build([seg(3, NF, vlit(8))], False), as_if=var(8),
+           params={'base': fbid, 'depth': 1 + st.depth(fbid), 'n': NF, 'extra': 1})
+    # an unknown pcm type and a float planes record of a bit depth that does not exist
+    up = _st.pack('<cBQ', b'u', 16, 4) + np.zeros(4, '<u4').tobytes()
+    uid = object_id('pcm', up)
+    st.write_record(uid, 'pcm', 'raw', [], {}, _z.ZstdCompressor().compress(up))
+    bad.append({'id': uid, 'why': 'pcm of an unknown sample type (u)', 'level': 'object'})
+    fp = _st.pack('<cBQ', b'f', 16, 4) + np.zeros(4, '<u4').tobytes()
+    fid_ = object_id('pcm', fp)
+    st.write_record(fid_, 'pcm', 'planes', [], {'kind': 'f', 'bits': 16, 'n': 4}, _z.ZstdCompressor().compress(np.zeros(16, np.uint8).tobytes()))
+    bad.append({'id': fid_, 'why': 'float planes with bits 16'})
+    # reserved object kinds are not readable in v1.0
+    for why, typ, raw in (('object of the reserved type array', 'array', b'{}'),
+                          ('tree entry of the reserved kind array',
+                           'tree', canonical_json({'entries': [{'exec': False, 'id': '0' * 64, 'kind': 'array', 'name': 'a'}]}))):
+        oid_ = object_id(typ, raw)
+        st.write_record(oid_, typ, 'raw', [], {}, _z.ZstdCompressor().compress(raw))
+        bad.append({'id': oid_, 'why': why, 'level': 'object'})
+    # audio objects of the new kinds (good) and broken ones (bad)
+    parts_id = st.put_blob(b'RIFF-like header and trailer bytes')
+    for kind, extra in (('rf64', {}), ('bw64', {}), ('w64', {}), ('aifc-le', {}), ('caf', {'order': 'be'})):
+        o = dict(aud, parts=parts_id, format=dict(aud['format'], kind=kind, prefix=20, payload=24000, **extra))
+        raw = canonical_json(o)
+        oid_ = st.put('audio', raw)
+        add_good(oid_, f'audio object of kind {kind}')
+    for why, o in (('audio caf without order', dict(aud, parts=parts_id, format=dict(aud['format'], kind='caf', prefix=20, payload=24000))),
+                   ('audio of an unknown format kind', dict(aud, format=dict(aud['format'], kind='mp3'))),
+                   ('audio float with bits 16', dict(aud, format=dict(aud['format'], sample='f', bits=16)))):
+        raw = canonical_json(o)
+        oid_ = object_id('audio', raw)
+        st.write_record(oid_, 'audio', 'raw', [], {}, _z.ZstdCompressor().compress(raw))
+        bad.append({'id': oid_, 'why': why, 'level': 'object'})
+
     # damaged copies that must be refused
     def damage(src, why, fn):
         raw = bytearray(open(st.path(src), 'rb').read())
@@ -425,7 +586,11 @@ def main():
         st.cache.clear()
         try:
             t_, c_ = st.read(b_['id'])
-            check(t_, c_)
+            if t_ == 'audio':
+                from seri.audio import check_audio
+                check_audio(json.loads(c_))
+            else:
+                check(t_, c_)
             raise SystemExit(f'not refused: {b_["why"]}')
         except (StorageError, ObjectError):
             pass

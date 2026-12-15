@@ -1,11 +1,27 @@
 # seri
 
-**seri** keeps the history of your exported audio. Keep working on `mix.wav`
-under the same name. Save a version after each bounce, then bring back an
-earlier take under a new name whenever you want to listen to both.
+**Version control for audio.** Keep exporting to `mix.wav`. Save the takes
+you care about, compare edits, and bring back an earlier mix without
+overwriting the one you are working on.
 
-> **Status: experimental.** The on-disk format is specified and tested, but
-> the software is young. Keep an independent backup of anything important.
+```text
+Before                              With seri
+song/                               song/
+  mix.wav                             mix.wav       current mix
+  mix-final.wav                       .seri/        saved versions
+  mix-final-2.wav
+  mix-final-2-quieter.wav
+```
+
+You decide when to save a version with `seri add` and `seri commit`.
+Your DAW keeps using the same filename. You can track project files,
+stems, artwork and notes in the same repository.
+
+> **Experimental software.** Keep an independent backup of important
+> recordings. Files outside the repository, plugins and sample libraries
+> need their own backups.
+
+[Build and test](#build-and-test) · [Compare two mixes](#compare-two-mixes) · [File formats](#file-formats) · [Specification](SPEC.md)
 
 ## Compare two mixes
 
@@ -25,7 +41,7 @@ Export the edited mix over `mix.wav` in your DAW. Then run
 
 ```sh
 seri diff
-seri add --effort max mix.wav
+seri add mix.wav
 seri commit -m "Adjust the fade"
 seri show v1:mix.wav -o old.wav
 ```
@@ -36,32 +52,79 @@ of future commits, export outside the repository or remove it after listening.
 On Windows PowerShell 5.1, use `-o` for binary output because `>` can change
 the bytes. Close any files listed as in use before retrying a switch or restore.
 
-The visible folder contains the current files. The hidden `.seri` directory
-holds their history. A volume change can alter nearly every sample, making
-byte-level comparisons less effective. seri can predict the new samples from
-a previous take and store the prediction errors. It can also keep a complete
-block when that takes less space. Savings depend on the edit.
+## Why audio needs a different kind of diff
 
-## Features
+Turn a mix down by 3 dB and almost every sample changes. Git can store both
+files, but a byte comparison alone cannot tell that the same gain change
+explains most of the new waveform.
 
-- WAV and AIFF files are restored byte for byte. FLAC preserves the decoded
-  samples by default. Use `*.flac exact-bytes` in `.seriattributes` before
-  the first import to preserve the original FLAC file, including its metadata.
-- Diff models for common edits: gain/fades, EQ, echo, reverb, saturation and
-  distortion, varispeed and time-stretch (WSOLA)
-- Git-like commands: `init`, `add`, `commit`, `log`, `branch`, `switch`,
-  `merge` (choose a version), `tag`, `push`, `pull`, `clone`, `gc`, `fsck`
-- SHA-256 object IDs; optional SSH signatures on commits and tags
-- Remotes over a folder path or SSH
+seri splits audio into blocks. It can reuse unchanged blocks and predict
+edited samples from an earlier version. It saves the prediction and the
+exact correction for each sample. If a complete block takes less space,
+seri can store that instead.
+
+```text
+Earlier samples  ->  Apply the saved edit  ->  Predicted samples
+                                             + Exact corrections
+                                             -------------------
+                                               Restored samples
+```
+
+The correction matters. Even if the prediction misses a sample by one bit,
+the restored recording must match. The amount saved depends on the edit.
+An unrelated take may need a full new recording.
+
+For edits such as varispeed or time stretching, try `seri add --effort max mix.wav`.
+It spends more time looking for a compact representation.
+
+## File formats
+
+Use WAV for work in progress and FLAC for delivery. **By default, seri
+restores the original file bytes**, including headers and metadata.
+
+| Input | How seri stores it |
+| --- | --- |
+| WAV, RF64, BW64, Wave64, AIFF, AIFF-C (including sowt), CAF | Supported linear PCM uses audio blocks. Container data is retained for exact reconstruction. |
+| 32-bit and 64-bit floating-point audio | Supports reversible float32 deltas and preserves float64 bit patterns. |
+| FLAC | Keeps the original file, including tags, artwork and compression settings. Small metadata edits can use binary deltas. |
+| Other files and unsupported audio encodings | Stores the original bytes and can reuse matching byte ranges. |
+
+For example, changing only the title of a 38,661-byte FLAC file added
+230 bytes of stored objects in one test. That figure excludes commit and
+tree data. Re-encoding an entire track can cost much more.
+
+### Opt into sample-based FLAC history
+
+If you prefer audio differences for 16-bit or 24-bit FLAC stems, put this
+line in `.seriattributes` before adding them.
+
+```text
+stems/*.flac samples
+```
+
+This option preserves the decoded samples. It does **not** guarantee the
+original tags, artwork or compressed bytes. The older `exact-bytes`
+attribute selects the default behavior. After changing a rule, use
+`seri add --renormalize stems/bass.flac` with the original file in place.
+Changing a rule cannot recover metadata missing from an earlier version.
+
+## Working with a team
+
+- Use `seri switch -c alternate` to try a different mix on a branch.
+  When edits conflict, audition the alternatives and choose which to keep.
+- Share history with `clone`, `fetch`, `pull` and `push` over a folder
+  path or SSH. The remote host needs seri for SSH transfers.
+- Sign commits and annotated tags with SSH keys. Objects use SHA-256 IDs.
+- Use `seri fsck` to check a repository. After an interruption, free up
+  disk space if needed, then run `seri fsck` and `seri status`. Keep
+  the recovery files inside `.seri` intact.
 
 ## Specification
 
-The repository format is defined in [`SPEC.md`](SPEC.md). Any implementation
-that decodes every `good` test vector and refuses every `bad` one in
-`tests/vectors/` is a seri 1.0 implementation.
-
-**Compatibility promise:** from public v1.0 on, every repository written by
-any seri can be read by every later seri. See SPEC.md, "互換性の約束".
+The [format specification](SPEC.md) is written in Japanese. From the
+public 1.0 release onward, later versions of seri will continue to read
+repositories written with earlier standard formats. Local extensions are
+outside this guarantee.
 
 ## Layout
 
@@ -100,21 +163,3 @@ in [the CI workflow](.github/workflows/ci.yml).
 Apache License 2.0. See [`LICENSE`](LICENSE). The software is provided
 "AS IS", without warranties or conditions of any kind (section 7) and
 without liability (section 8).
-
----
-
-## 日本語
-
-seri は、書き出した音声ファイルのためのバージョン管理ツールです。
-いつもの `mix.wav` に上書きして、気に入った段階でコミットします。
-以前の版は `.seri` に残ります。最初の版に `v1` というタグを付けておけば、
-`seri show v1:mix.wav -o old.wav` で、今のミックスを残したまま聴き比べられます。
-出力先には新しい名前を指定してください。Windows PowerShell 5.1 では
-音声のバイト列を保つため `-o` を使ってください。
-
-WAV と AIFF はファイル全体を、FLAC は標準で復号後のサンプルを復元します。
-FLAC のタグなども含めて保存するには、初回の `add` の前に
-`.seriattributes` に `*.flac exact-bytes` と書いてください。
-
-**実験的なソフトウェアです。** 大事なデータは別にバックアップを取ってください。
-ライセンスは Apache License 2.0 で、無保証です。

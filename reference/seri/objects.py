@@ -62,24 +62,28 @@ def parse_json(content):
 # ---------------------------------------------------------------- pcm
 class PCM:
     """One block of one channel. kind 'i': samples are integers that fit `bits` bits (signed).
-    kind 'f': samples are float32 bit patterns held as uint32 (bits is always 32)."""
+    kind 'f': samples are IEEE binary bit patterns: bits 32 (uint32, 4 bytes) or 64 (uint64, 8 bytes)."""
     __slots__ = ('kind', 'bits', 'x')
 
     def __init__(self, kind, bits, x):
         if kind not in ('i', 'f'):
             raise ObjectError(f'bad pcm kind {kind!r}')
-        if kind == 'f' and bits != 32:
-            raise ObjectError('float pcm must be 32 bit')
-        if not 1 <= bits <= 32:
+        if kind == 'f' and bits not in (32, 64):
+            raise ObjectError('float pcm must be 32 or 64 bit')
+        if kind == 'i' and not 1 <= bits <= 32:
             raise ObjectError('bits out of range')
         self.kind, self.bits = kind, bits
-        self.x = np.asarray(x, np.int64 if kind == 'i' else np.uint32)
+        self.x = np.asarray(x, np.int64 if kind == 'i' else (np.uint64 if bits == 64 else np.uint32))
+
+    @property
+    def width(self):
+        return 8 if self.kind == 'f' and self.bits == 64 else 4
 
     def __len__(self):
         return len(self.x)
 
     def content(self):
-        body = self.x.astype('<i4').tobytes() if self.kind == 'i' else self.x.astype('<u4').tobytes()
+        body = self.x.astype('<i4' if self.kind == 'i' else ('<u8' if self.bits == 64 else '<u4')).tobytes()
         return PCM_HEAD.pack(self.kind.encode(), self.bits, len(self.x)) + body
 
     @property
@@ -91,11 +95,14 @@ class PCM:
         if len(content) < PCM_HEAD.size:
             raise ObjectError('pcm too short')
         k, bits, n = PCM_HEAD.unpack_from(content)
-        if len(content) != PCM_HEAD.size + 4 * n:
-            raise ObjectError('pcm length mismatch')
         kind = k.decode('ascii', 'replace')
+        if kind not in ('i', 'f') or (kind == 'f' and bits not in (32, 64)) or (kind == 'i' and not 1 <= bits <= 32):
+            raise ObjectError('unknown pcm type')                      # e.g. a future type: not readable here
+        width = 8 if kind == 'f' and bits == 64 else 4
+        if len(content) != PCM_HEAD.size + width * n:
+            raise ObjectError('pcm length mismatch')
         body = content[PCM_HEAD.size:]
-        x = np.frombuffer(body, '<i4').astype(np.int64) if kind == 'i' else np.frombuffer(body, '<u4').copy()
+        x = np.frombuffer(body, '<i4').astype(np.int64) if kind == 'i' else np.frombuffer(body, '<u8' if width == 8 else '<u4').copy()
         p = PCM(kind, bits, x)
         if kind == 'i' and n and (x.min() < -(1 << (bits - 1)) or x.max() >= 1 << (bits - 1)):
             raise ObjectError('pcm sample out of range for its bit depth')

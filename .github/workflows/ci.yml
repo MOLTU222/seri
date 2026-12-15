@@ -26,7 +26,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Run Rust tests including 37 good, 30 bad and 3 FLAC vectors
+      - name: Run Rust tests including 55 good, 51 bad and 3 FLAC vectors
         run: cargo test --locked
 
       - name: Build the CLI for Python interoperability tests
@@ -49,9 +49,18 @@ jobs:
         run: |
           "$SERI_BIN" config --global user.name "Test Recorder"
           "$SERI_BIN" config --global user.email "test@example.invalid"
+      - name: Disk full on an isolated 48 MiB volume
+        if: runner.os == 'Linux'
+        run: |
+          volume=$(mktemp -d "$RUNNER_TEMP/seri-full.XXXXXXXX")
+          sudo mount -t tmpfs -o "size=48m,uid=$(id -u),mode=0700" tmpfs "$volume"
+          trap 'sudo umount "$volume" && rmdir "$volume"' EXIT
+          python tests/disk_full.py "$volume"
       - name: End-to-end tests
         if: runner.os == 'Linux'
-        run: python reference/tests/e2e.py
+        run: |
+          python reference/tests/mixed_test.py
+          python reference/tests/e2e.py
       - name: Remote tests
         if: runner.os == 'Linux'
         run: python reference/tests/remote_test.py
@@ -78,6 +87,11 @@ jobs:
           else
             echo "CLI verifier is not included in this distribution."
           fi
+      - name: Mixed history, metadata, container and float interoperability
+        if: runner.os == 'Linux'
+        run: |
+          python tests/format_roundtrip.py
+          python tests/metadata.py
       - name: Python and Rust interoperability
         if: runner.os == 'Linux'
         run: python tests/interop.py

@@ -10,7 +10,7 @@ const HELP: &str = "seri — version control for exported audio
 Usage: seri <command> [options]
 
 Start       init [--bare] [path] | clone <url> [path] | config [--global] key [value]
-Stage       add [--block seconds] [--carry seconds] [--restart n] [--effort fast|max] <paths...>
+Stage       add [--renormalize] [--block seconds] [--carry seconds] [--restart n] [--effort fast|max] <paths...>
             rm [-r] [--cached] <paths...> | mv <old> <new> | status [-s]
 History     commit [-a] [-s software] [-S | --no-gpg-sign] [--author 'Name <email>'] [--allow-empty] -m message
             log [--oneline] [--graph] [-n count] [rev] [-- paths...] | show [rev]
@@ -32,7 +32,14 @@ fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(err) if err.is::<seri::ClosedOutput>() => ExitCode::SUCCESS,
         Err(err) => {
-            let text = format!("{err:#}");
+            let text = if err.chain().any(|e| {
+                e.downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::StorageFull)
+            }) {
+                format!("error: disk full. Free space and try again. {err:#}")
+            } else {
+                format!("{err:#}")
+            };
             let (prefix, code) = if text == "setting not found" {
                 return ExitCode::FAILURE;
             } else if text.starts_with("usage:") || text.starts_with("invalid arguments for seri") {

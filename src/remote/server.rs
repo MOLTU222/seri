@@ -152,7 +152,9 @@ fn ids(req: &Value) -> Result<Vec<&str>> {
 
 fn put(dir: &Path, input: &mut impl Read, n: u64) -> Result<()> {
     let _lock = lock(dir)?;
-    let mut batch = Batch::new(dir);
+    let mut batch = Batch::new(dir)?;
+    let view = batch.view.path().to_owned();
+    let dir = view.as_path();
     for _ in 0..n {
         let record = wire::record(input)?;
         let obj = codec::decode(dir, &record)?;
@@ -205,11 +207,13 @@ fn request(dir: &Path, req: &Value, input: &mut impl Read, out: &mut impl Write)
             return Ok(true);
         }
         "put" => {
-            put(dir, input, req["n"].as_u64().context("invalid put count")?)?;
+            repo::recovery::run(dir, || {
+                put(dir, input, req["n"].as_u64().context("invalid put count")?)
+            })?;
             json!({"ok":true})
         }
         "update" => {
-            update(dir, req)?;
+            repo::recovery::run(dir, || update(dir, req))?;
             json!({"ok":true})
         }
         "bye" => json!({"ok":true}),
@@ -236,8 +240,15 @@ pub(super) fn serve(root: &Path) -> Result<()> {
         root
     };
     let mut out = io::BufWriter::new(io::stdout().lock());
-    let result =
-        repo::check_format(dir).and_then(|()| session(dir, &mut io::stdin().lock(), &mut out));
+    let result = repo::check_format(dir).and_then(|()| {
+        // SSH clients can pass ../shared. Resolve it before adding journal,
+        // quarantine and object components. On Windows this also supplies
+        // the extended path prefix needed by temporary-file persistence.
+        let resolved = dir.canonicalize()?;
+        let dir = resolved.as_path();
+        drop(repo::recovery::enter(dir, false)?);
+        session(dir, &mut io::stdin().lock(), &mut out)
+    });
     if let Err(err) = result {
         // A broken frame may leave an unknown amount of input pending. Send one
         // error and close instead of treating record bytes as a new operation.

@@ -51,7 +51,15 @@ impl Display {
             return Ok(!files.is_empty());
         }
         for id in next.iter() {
-            if self.files(dir, Some(id))? == files {
+            let parent = self.files(dir, Some(id))?;
+            let mut same = parent.len() == files.len();
+            for (p, e) in &files {
+                if !same || !equivalent(dir, Some(e), parent.get(p))? {
+                    same = false;
+                    break;
+                }
+            }
+            if same {
                 // This merge took exactly this parent's version of the path.
                 *next = vec![id.clone()];
                 return Ok(false);

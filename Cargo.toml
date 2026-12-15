@@ -10,6 +10,7 @@ description = "Lossless audio version control for the seri v1 repository format"
 anyhow = "1"
 hex = "0.4"
 ignore = "0.4"
+same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 sha2 = "0.10"

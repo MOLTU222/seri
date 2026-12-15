@@ -22,7 +22,7 @@ import shlex
 import struct
 import subprocess
 
-from .objects import canonical_json, check, is_id, object_id
+from .objects import TYPES, ObjectError, canonical_json, check, is_id, object_id
 from .storage import StorageError
 
 
@@ -109,8 +109,15 @@ class Server:
         for d in h['deps']:
             if not st.has(d):
                 raise RemoteError(f'base {d[:10]} missing')
+        if h['type'] not in TYPES:
+            raise RemoteError(f'unknown object type {h["type"]!r}: a newer seri is needed; nothing was changed')
         content = st._decode(h, raw[off:], 0)
         oid = object_id(h['type'], content)
+        if h['type'] == 'audio':
+            from .audio import check_audio
+            check_audio(json.loads(content))
+        elif h['type'] != 'blob':
+            check(h['type'], content)                # unknown tree kinds, pcm types, ... are refused
         p = st.path(oid)
         if os.path.exists(p):
             return oid, False
@@ -499,7 +506,7 @@ def clone(url, dest, log=print):
         raise RemoteError(f'{dest} exists and is not empty')
     os.makedirs(dest, exist_ok=True)
     r = Repo.init(dest)
-    os.remove(os.path.join(dest, '.seriignore'))
+    pass                                             # init writes no .seriignore
     r.config['remotes'] = {'origin': url if parse_url(url)[0] == 'ssh' else os.path.abspath(url)}
     r.save_config()
     info = fetch(r, 'origin', log)

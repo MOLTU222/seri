@@ -1,7 +1,7 @@
 """Audio files as objects (spec: "中間表現", "オブジェクトとID" audio).
 
 audio object (canonical JSON):
-  format  {kind: wav|aiff|flac, sample: i|f, bits, channels, rate, [prefix, payload]}  how to rebuild
+  format  {kind: wav|rf64|bw64|w64|aiff|aifc-le|caf|flac, sample: i|f, bits, channels, rate, [prefix, payload], [order]}  how to rebuild
   parts   blob id of the bytes around the samples (wav/aiff headers, metadata, padding) or null (flac)
   frames  samples per channel
   block, carry, restart   block settings used (samples, samples, blocks); block is the nominal length
@@ -33,8 +33,19 @@ def check_audio(a):
     if set(a) != need:
         raise ObjectError('bad audio object')
     f = a['format']
-    if f.get('kind') not in ('wav', 'aiff', 'flac') or f.get('sample') not in ('i', 'f'):
+    kind = f.get('kind')
+    keys = {'kind', 'sample', 'bits', 'channels', 'rate'}
+    if kind != 'flac':
+        keys |= {'prefix', 'payload'} | ({'order'} if kind == 'caf' else set())
+    if kind not in ('wav', 'rf64', 'bw64', 'w64', 'aiff', 'aifc-le', 'caf', 'flac') or set(f) != keys:
         raise ObjectError('bad audio format')
+    if kind == 'caf' and f['order'] not in ('le', 'be'):
+        raise ObjectError('bad audio format')
+    s, b = f.get('sample'), f.get('bits')
+    if not ((s == 'i' and b in (8, 16, 24, 32)) or (s == 'f' and b in (32, 64))):
+        raise ObjectError('bad audio sample type')
+    if kind == 'flac' and (s != 'i' or b not in (16, 24)):
+        raise ObjectError('bad audio sample type')
     ch = f.get('channels')
     if not _int(ch) or not 1 <= ch <= 64 or not _int(a['frames']) or not _int(a['block']) or a['block'] < 1:
         raise ObjectError('bad audio shape')
@@ -95,7 +106,15 @@ class Reference:
 
     def usable(self, src):
         f = self.a['format']
-        return f['sample'] == 'i' and f['bits'] <= 24 and f['rate'] == src.rate
+        if f['rate'] != src.rate:
+            return False
+        if f['sample'] == 'f' and f['bits'] == 32:             # float32: same-position fdelta only
+            return src.sample == 'f' and src.bits == 32
+        return f['sample'] == 'i' and f['bits'] <= 24
+
+    @property
+    def is_float(self):
+        return self.a['format']['sample'] == 'f'
 
     def plan(self, src, L, margin=0):
         fn = np.concatenate([_features(src.read(s, min(s + L, src.frames))) for s in range(0, src.frames, L)] or [np.zeros(0)])
@@ -133,8 +152,18 @@ class Reference:
             prev = k
         self.starts = starts
 
+    def same_block(self, i, c, n):
+        """float32: the reference's block i of channel c, if it is a float32 block of the same length."""
+        a = self.a
+        f = a['format']
+        if f.get('sample') != 'f' or f.get('bits') != 32 or i >= len(a['blocks']) or c >= len(a['blocks'][i]):
+            return None
+        return a['blocks'][i][c] if a['lens'][i] == n else None
+
     def windows(self, i, n, margin):
         """For new block i of length n: one {channel: window} per candidate start in the reference."""
+        if self.is_float:
+            return [{}]
         ch = self.a['format']['channels']
         return [{c: window_spec(self.a, c, s - margin, s + n + margin) for c in range(ch)} for s in self.starts[i]]
 
@@ -150,7 +179,8 @@ def build(store, src, refs, cfg, log=print):
     refs = [r for r in refs if r.usable(src)]
     t0 = time.time()
     for r in refs:
-        r.plan(src, L, M)
+        if not r.is_float:
+            r.plan(src, L, M)
     if refs:
         log(f'    aligned against {", ".join(r.label for r in refs)} ({time.time() - t0:.1f} s)')
     nblk = (src.frames + L - 1) // L
@@ -182,7 +212,11 @@ def build(store, src, refs, cfg, log=print):
                 pid, px = prev[c]
                 h = min(C, len(px))
                 hist = ({'cat': [pid], 'off': len(px) - h, 'len': h}, px[-h:])
-            oid, n, note = store.put_pcm(pcm, cands, hist, budget_f * len(x) / rate, cfg['keyframe_interval'])
+            fb = []
+            if src.sample == 'f' and src.bits == 32:
+                fb = [(f'{r.label} ch{c + 1}', r.same_block(i, c, len(x))) for r in refs]
+                fb = [(lab, b) for lab, b in fb if b]
+            oid, n, note = store.put_pcm(pcm, cands, hist, budget_f * len(x) / rate, cfg['keyframe_interval'], fb)
             stored += n
             ids.append(oid)
             notes.append(f'ch{c + 1} {note}')

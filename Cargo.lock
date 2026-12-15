@@ -357,6 +357,7 @@ dependencies = [
  "anyhow",
  "hex",
  "ignore",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

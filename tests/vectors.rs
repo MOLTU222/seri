@@ -36,8 +36,8 @@ fn check(dir: &str, counts: (usize, usize)) -> Result<()> {
 }
 
 #[test]
-fn appendix_b8_37_good_30_bad() -> Result<()> {
-    check("vectors", (37, 30))
+fn appendix_b8_55_good_51_bad() -> Result<()> {
+    check("vectors", (55, 51))
 }
 
 #[test]

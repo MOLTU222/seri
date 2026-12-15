@@ -50,7 +50,7 @@ pub(super) fn clean_previews(
 ) -> Result<()> {
     for (side, e) in previews(dir, name, entry)? {
         let path = work_path(dir, &side)?;
-        if path.is_file() && fs::read(&path)? == e.bytes(dir)? {
+        if path.is_file() && e.matches_path(dir, &path)? {
             changes.remove(&side)?;
         }
     }
@@ -122,6 +122,9 @@ fn abort(dir: &Path) -> Result<()> {
         clean_previews(dir, name, e, &mut changes)?;
     }
     replace_with(dir, &idx, &mut original, true, changes)?;
+    for name in ["MERGE_HEAD", "MERGE_MSG"] {
+        recovery::metadata(dir, &dir.join(name))?;
+    }
     fs::remove_file(dir.join("MERGE_HEAD"))?;
     if dir.join("MERGE_MSG").try_exists()? {
         fs::remove_file(dir.join("MERGE_MSG"))?;
@@ -205,14 +208,31 @@ fn combine(dir: &Path, base: &Index, sides: &BTreeMap<String, Index>) -> Result<
     for path in paths {
         let before = base.get(path);
         let mut changed = Vec::new();
+        let ours = sides.get("ours").and_then(|s| s.get(path));
+        let mut exec = before.is_some_and(|e| e.exec);
         for idx in sides.values() {
             let candidate = idx.get(path);
-            if candidate != before && !changed.contains(&candidate) {
-                changed.push(candidate);
+            if let Some(e) = candidate
+                && before.is_none_or(|b| b.exec != e.exec)
+            {
+                exec = e.exec
+            }
+            if same_content(dir, candidate, before)? {
+                continue;
+            }
+            let mut duplicate = false;
+            for &prior in &changed {
+                if same_content(dir, candidate, prior)? {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if !duplicate {
+                changed.push(candidate)
             }
         }
         let chosen = match changed.as_slice() {
-            [] => before.cloned(),
+            [] => ours.cloned(),
             [only] => (*only).cloned(),
             _ => text_merge(dir, before, &changed)?.or_else(|| {
                 Some(Entry {
@@ -225,7 +245,15 @@ fn combine(dir: &Path, base: &Index, sides: &BTreeMap<String, Index>) -> Result<
                 })
             }),
         };
-        if let Some(entry) = chosen {
+        if let Some(mut entry) = chosen {
+            if !entry.conflict {
+                if same_content(dir, ours, Some(&entry))?
+                    && let Some(ours) = ours
+                {
+                    entry = ours.clone()
+                }
+                entry.exec = exec;
+            }
             result.insert(path.clone(), entry);
         }
     }
@@ -335,6 +363,9 @@ pub fn merge(dir: &Path, args: &[String]) -> Result<()> {
                 changes.write(&side, &entry)?;
             }
         }
+    }
+    for name in ["MERGE_HEAD", "MERGE_MSG"] {
+        recovery::metadata(dir, &dir.join(name))?;
     }
     replace_with(dir, &idx, &mut result, false, changes)?;
     atomic(

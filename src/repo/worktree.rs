@@ -4,6 +4,7 @@ mod transaction;
 use super::*;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 pub(super) use status::renames;
 pub(super) use transaction::Changes;
 use unicode_normalization::UnicodeNormalization;
@@ -67,13 +68,62 @@ impl Entry {
             _ => bail!("invalid file entry"),
         }
     }
-    fn stat(&mut self, p: &Path, data: &[u8]) -> Result<()> {
+    pub fn write_to(&self, dir: &Path, mut out: impl std::io::Write) -> Result<String> {
+        ensure!(!self.conflict, "unresolved conflict");
+        let o = codec::read(dir, &self.id)?;
+        ensure!(o.kind == self.kind, "wrong file type");
+        match o.kind.as_str() {
+            "audio" => audio::restore_to(dir, &parse(&o.data)?, out),
+            "blob" => {
+                out.write_all(&o.data)?;
+                Ok(object::sha256(&o.data))
+            }
+            _ => bail!("invalid file entry"),
+        }
+    }
+    pub fn matches_path(&self, dir: &Path, path: &Path) -> Result<bool> {
+        let digest = file_hash(path)?;
+        if self.kind == "audio" {
+            let meta = json_object(dir, &self.id, "audio")?;
+            if meta["file"]["exact"] == "samples" {
+                return audio::matches_samples(dir, &meta, path);
+            }
+        }
+        Ok(self.write_to(dir, std::io::sink())? == digest)
+    }
+    fn stat(&mut self, p: &Path, sum: String) -> Result<()> {
         let m = p.metadata()?;
         self.mtime_ns = mtime(&m);
         self.size = m.len();
-        self.sha256 = object::sha256(data);
+        self.sha256 = sum;
         Ok(())
     }
+}
+pub(super) fn file_hash(path: &Path) -> Result<String> {
+    let mut h = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut h)?;
+    Ok(hex::encode(h.finalize()))
+}
+pub(super) fn same_content(dir: &Path, a: Option<&Entry>, b: Option<&Entry>) -> Result<bool> {
+    let (Some(a), Some(b)) = (a, b) else {
+        return Ok(a == b);
+    };
+    ensure!(!a.conflict && !b.conflict, "unresolved conflict");
+    if a.kind == b.kind && a.id == b.id {
+        return Ok(true);
+    }
+    let key = |e: &Entry| -> Result<_> {
+        if e.kind == "audio" {
+            let value = json_object(dir, &e.id, "audio")?;
+            return audio::content(dir, &value);
+        }
+        let bytes = e.bytes(dir)?;
+        Ok((bytes.len(), object::sha256(&bytes)))
+    };
+    Ok(key(a)? == key(b)?)
+}
+pub(super) fn equivalent(dir: &Path, a: Option<&Entry>, b: Option<&Entry>) -> Result<bool> {
+    Ok(a == b || (a.map(|e| e.exec) == b.map(|e| e.exec) && same_content(dir, a, b)?))
 }
 pub(super) type Index = BTreeMap<String, Entry>;
 
@@ -168,9 +218,30 @@ pub(super) fn index(dir: &Path) -> Result<Index> {
         check_name(p)?;
         e.check()?
     }
+    validate_names(dir, &entries)?;
     Ok(entries)
 }
+fn validate_names(dir: &Path, idx: &Index) -> Result<()> {
+    if !folds_case(dir)? {
+        return Ok(());
+    }
+    let mut spelling = std::collections::HashMap::new();
+    for name in idx.keys() {
+        for prefix in name
+            .match_indices('/')
+            .map(|(i, _)| &name[..i])
+            .chain(std::iter::once(name.as_str()))
+        {
+            if let Some(first) = spelling.insert(prefix.to_lowercase(), prefix) {
+                ensure!(first == prefix, "case collision: {first} and {prefix}");
+            }
+        }
+    }
+    Ok(())
+}
 pub(super) fn save(dir: &Path, idx: &Index) -> Result<()> {
+    recovery::metadata(dir, &dir.join("index"))?;
+    validate_names(dir, idx)?;
     let mut entries = serde_json::to_value(idx)?;
     for (name, e) in idx {
         if e.conflict {
@@ -245,6 +316,7 @@ pub(super) fn write_tree(dir: &Path, idx: &Index) -> Result<String> {
 
 fn ignores(dir: &Path) -> Result<Gitignore> {
     let mut b = GitignoreBuilder::new(root(dir)?);
+    b.case_insensitive(folds_case(dir)?)?;
     // Read user patterns last so an explicit !pattern can undo defaults.
     for pattern in [
         "*.pk",
@@ -268,7 +340,7 @@ fn ignores(dir: &Path) -> Result<Gitignore> {
 }
 pub(super) fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
     let file = root(dir)?.join(".seriattributes");
-    let (mut audio, mut exact) = (true, false);
+    let (mut audio, mut exact) = (true, true);
     if file.is_file() && !file.is_symlink() {
         for line in fs::read_to_string(file)?.lines() {
             let mut fields = line.split_whitespace();
@@ -279,6 +351,7 @@ pub(super) fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
                 continue;
             }
             let mut b = GitignoreBuilder::new(root(dir)?);
+            b.case_insensitive(folds_case(dir)?)?;
             b.add_line(None, pattern)?;
             if b.build()?.matched(name, false).is_ignore() {
                 for attr in fields {
@@ -286,7 +359,8 @@ pub(super) fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
                         "-audio" => audio = false,
                         "audio" => audio = true,
                         "exact-bytes" => exact = true,
-                        "-exact-bytes" => exact = false,
+                        "samples" => exact = false,
+                        "-samples" | "-exact-bytes" => exact = true,
                         _ => {}
                     }
                 }
@@ -298,6 +372,11 @@ pub(super) fn attributes(dir: &Path, name: &str) -> Result<(bool, bool)> {
 fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
     let mut pending = vec![String::new()];
     let mut paths = BTreeSet::new();
+    let folded = if folds_case(dir)? {
+        idx.keys().map(|n| n.to_lowercase()).collect::<HashSet<_>>()
+    } else {
+        HashSet::new()
+    };
     let ignore = ignores(dir)?;
     let sides = merge::side_names(dir)?;
     while let Some(prefix) = pending.pop() {
@@ -327,7 +406,10 @@ fn untracked(dir: &Path, idx: &Index) -> Result<BTreeSet<String>> {
             }
             if kind.is_dir() {
                 pending.push(name + "/")
-            } else if kind.is_file() && !idx.contains_key(&name) {
+            } else if kind.is_file()
+                && !idx.contains_key(&name)
+                && !folded.contains(&name.to_lowercase())
+            {
                 paths.insert(name);
             }
         }
@@ -346,11 +428,7 @@ pub(super) fn clean(dir: &Path, name: &str, e: &Entry) -> Result<bool> {
     if e.size == meta.len() && e.mtime_ns != 0 && e.mtime_ns == mtime(&meta) {
         return Ok(true);
     }
-    let data = fs::read(p)?;
-    if !e.sha256.is_empty() && object::sha256(&data) == e.sha256 {
-        return Ok(true);
-    }
-    Ok(data == e.bytes(dir)?)
+    e.matches_path(dir, &p)
 }
 pub(super) fn require_clean(dir: &Path, idx: &Index) -> Result<()> {
     ensure!(head(dir)? == *idx, "staged changes would be overwritten");
@@ -362,9 +440,7 @@ pub(super) fn require_clean(dir: &Path, idx: &Index) -> Result<()> {
 pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<()> {
     let mut idx = index(dir)?;
     let committed = head(dir)?;
-    let override_settings = args.iter().any(|arg| {
-        ["--block", "--carry", "--restart"].contains(&arg.split('=').next().unwrap_or(""))
-    });
+    let renormalize = flag(&mut args, &["--renormalize"]);
     let settings = [
         (["--block"], "block.seconds", "30"),
         (["--carry"], "block.carry", "1"),
@@ -386,6 +462,7 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
         try_gain: values[3] == "max",
     };
     let settings = audio::Settings {
+        budget: config(dir, "core.budgetFactor", "3")?.parse()?,
         seconds: values[0].parse()?,
         carry: values[1].parse()?,
         restart: values[2].parse()?,
@@ -423,22 +500,29 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
         }
         if path.is_file() {
             let (use_audio, exact) = attributes(dir, &name)?;
-            let change_format = old.is_some_and(|e| e.kind == "audio")
-                && (!use_audio || exact || override_settings);
-            if !change_format
+            let before = path.metadata()?;
+            let unchanged = || -> Result<()> {
+                let after = path.metadata()?;
+                ensure!(
+                    before.len() == after.len() && before.modified()? == after.modified()?,
+                    "{name} changed while it was being read (file is being written)"
+                );
+                Ok(())
+            };
+            if !renormalize
                 && let Some(e) = old
                 && clean(dir, &name, e)?
             {
+                unchanged()?;
                 continue;
             }
-            let data = fs::read(&path)?;
             let parent = committed
                 .get(&name)
                 .filter(|e| e.kind == "audio")
                 .map(|e| json_object(dir, &e.id, "audio"))
                 .transpose()?;
             let audio = if use_audio {
-                audio::import(dir, &data, exact, settings, parent.as_ref())?
+                audio::import_path(dir, &path, exact, settings, parent.as_ref())?
             } else {
                 None
             };
@@ -450,6 +534,8 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
             let mut e = if let Some(k) = audio {
                 Entry::new("audio", k, exec)
             } else {
+                ensure!(before.len() <= 1 << 32, "blob exceeds format limit");
+                let data = fs::read(&path)?;
                 let base = committed
                     .get(&name)
                     .filter(|e| e.kind == "blob")
@@ -460,7 +546,20 @@ pub(super) fn stage(dir: &Path, mut args: Vec<String>, tracked: bool) -> Result<
                     exec,
                 )
             };
-            e.stat(&path, &data)?;
+            let sum = if e.kind == "audio" {
+                string(&json_object(dir, &e.id, "audio")?["file"]["sha256"])?.to_owned()
+            } else {
+                file_hash(&path)?
+            };
+            if !renormalize
+                && let Some(prev) = old.filter(|e| !e.conflict)
+                && same_content(dir, Some(prev), Some(&e))?
+            {
+                e = prev.clone();
+                e.exec = exec;
+            }
+            e.stat(&path, sum)?;
+            unchanged()?;
             if !tracked {
                 outln!("  {name}: {} ({} bytes)", e.kind, e.size);
             }
@@ -484,23 +583,21 @@ pub(super) fn replace_with(
     force: bool,
     mut changes: Changes,
 ) -> Result<()> {
-    let mut on_disk = HashSet::new();
+    validate_names(dir, next)?;
     for (name, e) in next.iter_mut() {
         let p = work_path(dir, name)?;
-        let key = if cfg!(windows) {
-            name.to_lowercase()
-        } else {
-            name.clone()
-        };
-        ensure!(on_disk.insert(key), "case collision: {name}");
+
         if e.conflict {
             continue;
         }
         if !force
             && let Some(prev) = old.get(name)
-            && e == prev
+            && !prev.conflict
+            && equivalent(dir, Some(e), Some(prev))?
         {
-            *e = prev.clone();
+            e.size = prev.size;
+            e.mtime_ns = prev.mtime_ns;
+            e.sha256.clone_from(&prev.sha256);
             continue;
         }
         ensure!(
@@ -627,5 +724,57 @@ pub(super) fn run(dir: &Path, cmd: &str, mut args: Vec<String>) -> Result<()> {
             transaction::rename(dir, &a, &b, &idx)
         }
         _ => bail!("unknown command"),
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_and_unborn_branch() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let d = init(t.path(), false)?;
+        assert!(checked_out(&d, "MAIN")?);
+        let main = d.join("refs/heads/main");
+        fs::create_dir_all(main.parent().unwrap())?;
+        fs::write(&main, "a".repeat(64))?;
+        if !folds_case(&d)? {
+            fs::write(d.join("refs/heads/MAIN"), "a".repeat(64))?;
+            assert!(!checked_out(&d, "MAIN")?);
+        } else {
+            assert!(checked_out(&d, "MAIN")?);
+            assert!(check_spelling(&d, &d.join("refs/heads/MAIN")).is_err());
+        }
+        // Sandboxed Windows and some volumes disallow creating hard links.
+        match fs::hard_link(main, d.join("refs/heads/alias")) {
+            Ok(()) => assert!(checked_out(&d, "alias")?),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                assert!(!checked_out(&d, "alias")?);
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn patterns_and_directory_prefixes_use_volume_case() -> Result<()> {
+        let t = tempfile::tempdir()?;
+        let d = init(t.path(), false)?;
+        let folded = folds_case(&d)?;
+        fs::write(t.path().join(".seriignore"), "*.mix")?;
+        fs::write(t.path().join(".seriattributes"), "*.flac samples")?;
+        assert_eq!(ignores(&d)?.matched("a.MIX", false).is_ignore(), folded);
+        assert_eq!(attributes(&d, "a.FLAC")?, (true, !folded));
+        let mut idx = Index::new();
+        idx.insert("A/1".into(), Entry::default());
+        idx.insert("a/2".into(), Entry::default());
+        assert_eq!(validate_names(&d, &idx).is_err(), folded);
+        Ok(())
     }
 }

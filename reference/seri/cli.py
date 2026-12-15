@@ -86,7 +86,8 @@ def cmd_serve(a):
 
 def cmd_add(a):
     r = R.Repo.find()
-    r.add(a.paths, effort=a.effort, block_seconds=a.block, carry_seconds=a.carry, restart_blocks=a.restart)
+    r.add(a.paths, renormalize=a.renormalize, effort=a.effort, block_seconds=a.block, carry_seconds=a.carry,
+          restart_blocks=a.restart)
 
 
 def cmd_rm(a):
@@ -174,7 +175,10 @@ def _changes(r, old_files, new_files):
         o, n = old_files.get(p), new_files.get(p)
         if o and n and o['id'] == n['id']:
             continue
-        out.append((p, o, n))
+        c = r.change_of(o, n)
+        if c is None:
+            continue
+        out.append((p, o, n) if c != 'renormalized' else (p, o, dict(n, renormalized=True)))
     return out
 
 
@@ -182,6 +186,9 @@ def _print_changes(r, changes, detail=True):
     for p, o, n in changes:
         if not n:
             print(f'  deleted   {p}')
+            continue
+        if n.get('renormalized'):
+            print(f'  renormalized  {p}{_audio_line(r, n)} (same content, stored another way)')
             continue
         print(f'  {"modified" if o else "new file"}  {p}{_audio_line(r, n)}')
         if detail and n['kind'] == 'audio':
@@ -430,7 +437,7 @@ def main(argv=None):
     s.add_argument('-f', '--force', action='store_true'); s.add_argument('--tags', action='store_true')
     s.add_argument('-d', '--delete', action='store_true'); s.set_defaults(fn=cmd_push)
     s = sub.add_parser('serve'); s.add_argument('path'); s.set_defaults(fn=cmd_serve)
-    s = sub.add_parser('add'); s.add_argument('paths', nargs='+')
+    s = sub.add_parser('add'); s.add_argument('paths', nargs='+'); s.add_argument('--renormalize', action='store_true')
     s.add_argument('--effort', choices=['fast', 'max']); s.add_argument('--block', type=float)
     s.add_argument('--carry', type=float); s.add_argument('--restart', type=int); s.set_defaults(fn=cmd_add)
     s = sub.add_parser('rm'); s.add_argument('paths', nargs='+'); s.add_argument('--cached', action='store_true')

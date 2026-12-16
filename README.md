@@ -17,9 +17,13 @@ You decide when to save a version with `seri add` and `seri commit`.
 Your DAW keeps using the same filename. You can track project files,
 stems, artwork and notes in the same repository.
 
-> **Experimental software.** Keep an independent backup of important
-> recordings. Files outside the repository, plugins and sample libraries
-> need their own backups.
+> **Experimental software.** This is a personal project. I cannot guarantee
+> replies or fixes. Keep independent backups of your originals, project files,
+> plugins and sample libraries.
+>
+> **Use trusted repositories only.** Do not clone or fetch from people you
+> do not trust. This includes fetching through `seri pull`. Further testing
+> with deliberately malformed repositories is planned after release.
 
 [Build and test](#build-and-test) · [Compare two mixes](#compare-two-mixes) · [File formats](#file-formats) · [Specification](SPEC.md)
 
@@ -57,14 +61,14 @@ the bytes. Close any files listed as in use before retrying a switch or restore.
 
 ## Why audio needs a different kind of diff
 
-Turn a mix down by 3 dB and almost every sample changes. Git can store both
-files, but a byte comparison alone cannot tell that the same gain change
-explains most of the new waveform.
+Turning a mix down by 3 dB can change samples throughout the recording.
+Git can store both files. Its pack format can reuse matching byte ranges.
+seri can also use a gain factor to predict the new sample values.
 
 seri splits audio into blocks. It can reuse unchanged blocks and predict
-edited samples from an earlier version. It saves the prediction and the
-exact correction for each sample. If a complete block takes less space,
-seri can store that instead.
+edited samples from an earlier version. It stores the prediction parameters
+and the exact corrections needed to reconstruct the edited samples. If a
+complete block takes less space, seri can store that instead.
 
 ```text
 Earlier samples  ->  Apply the saved edit  ->  Predicted samples
@@ -75,15 +79,15 @@ Earlier samples  ->  Apply the saved edit  ->  Predicted samples
 
 The correction matters. Even if the prediction misses a sample by one bit,
 the restored recording must match. The amount saved depends on the edit.
-An unrelated take may need a full new recording.
+Compression after limiting, reverb or dithering is still being measured.
 
 For edits such as varispeed or time stretching, try `seri add --effort max mix.wav`.
 It spends more time looking for a compact representation.
 
 ## File formats
 
-Use WAV for work in progress and FLAC for delivery. **By default, seri
-restores the original file bytes**, including headers and metadata.
+By default, seri stores the information needed to restore the original
+file bytes, including headers and metadata.
 
 | Input | How seri stores it |
 | --- | --- |
@@ -92,9 +96,10 @@ restores the original file bytes**, including headers and metadata.
 | FLAC | Keeps the original file, including tags, artwork and compression settings. Small metadata edits can use binary deltas. |
 | Other files and unsupported audio encodings | Stores the original bytes and can reuse matching byte ranges. |
 
-For example, changing only the title of a 38,661-byte FLAC file added
-230 bytes of stored objects in one test. That figure excludes commit and
-tree data. Re-encoding an entire track can cost much more.
+In one [FLAC test](tests/format_roundtrip.py), changing only the title
+from `Blue` to `Amber` changed the file size from 38,660 to 38,661 bytes.
+The new objects written by `seri add` totaled 230 bytes, excluding commit
+and tree data. The test checks that both versions restore byte for byte.
 
 ### Opt into sample-based FLAC history
 
@@ -146,17 +151,16 @@ For a possible security issue, follow the [private reporting instructions](SECUR
 
 ## Specification
 
-The [format specification](SPEC.md) is written in Japanese. From the
-public 1.0 release onward, later versions of seri will continue to read
-repositories written with earlier standard formats. Local extensions are
-outside this guarantee.
+The [format specification](SPEC.md) is written in Japanese. It defines
+backward compatibility with standard 1.0 repositories as a requirement
+for future readers. Local extensions fall outside that requirement.
 
 ## Layout
 
 | Path | Contents |
 | --- | --- |
 | `src/` | Rust implementation (the `seri` command) |
-| `reference/` | Python reference implementation (slow, readable) |
+| `reference/` | Python reference implementation |
 | `tests/vectors/` | Conformance test vectors |
 | `tests/vectors-flac/` | Additional 12-, 16- and 20-bit FLAC vectors |
 | `tests/` | Rust tests, Python interoperability checks and audio benchmarks |
@@ -177,7 +181,6 @@ cargo test --locked --test vectors
 ```
 
 The binary is `target/release/seri` (`seri.exe` on Windows).
-The Windows x64 archive also includes a ready-to-run `seri.exe`.
 Recording local time offsets uses Windows PowerShell or the system `date` command.
 Signing and verification need OpenSSH `ssh-keygen` with `-Y` support.
 For the Python interoperability suite, see the dependencies and commands
@@ -185,6 +188,6 @@ in [the CI workflow](.github/workflows/ci.yml).
 
 ## License
 
-Apache License 2.0. See [`LICENSE`](LICENSE). The software is provided
-"AS IS", without warranties or conditions of any kind (section 7) and
-without liability (section 8).
+seri is licensed under the [Apache License 2.0](LICENSE). Sections 7 and
+8 cover the warranty disclaimer and limits on liability. See
+[third-party notices](THIRD_PARTY_NOTICES.md) for dependency licenses.
